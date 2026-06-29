@@ -1,0 +1,1738 @@
+---
+title: "St. Cloud Area Leading Economic Indicator: Model Documentation"
+subtitle: "Phase 3 — Quarterly Business Survey Composite Indices"
+author: "St. Cloud State University Center for Policy Research and Community Engagement"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  word_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width  = 9,
+  fig.height = 5
+)
+```
+
+------------------------------------------------------------------------
+
+# Overview and Purpose
+
+This document is the third phase of the St. Cloud Area Leading Economic
+Indicator (LEI) technical record. Phase 1 established a univariate
+autoregressive benchmark using only the history of private-sector
+employment. Phase 2 tested monthly macroeconomic indicators; of the four
+candidates evaluated, only business incorporations showed any
+out-of-sample improvement, and that improvement was fragile across
+holdout windows and dependent-variable specifications. The AR benchmark
+from Phase 1 is therefore carried forward unchanged as the Phase 2
+result.
+
+Phase 3 introduces the quarterly St. Cloud Area Business Survey. Local
+business leaders are asked each quarter to evaluate eight dimensions of
+business activity — current conditions over the last three months, and
+expectations for the same eight dimensions six months hence. Rather than
+screening all sixteen series individually, this document first condenses
+them into composite indices using two aggregation methods
+(equal-weighting and principal components analysis), then tests those
+composites against the Phase 1 AR benchmark at two forecast horizons.
+
+Three design decisions shape the analysis:
+
+1. **Quarterly-average employment** is the dependent variable
+   throughout, consistent with Phases 1 and 2 and with the original
+   Hughes (2018) specification. The survey's administration in the
+   middle month of each quarter means there is a one-month look-ahead
+   in the third month of the quarterly average, but this contamination
+   is mild in practice — employment changes slowly, and a single month
+   contributes only one-third weight to the average. The empirical
+   gains from switching to a middle-month series did not justify the
+   loss of comparability with prior work.
+
+2. **Two composite methods** — equal-weighted standardized indices and
+   PCA first components — are constructed separately for the Current
+   and Future survey blocks, then tested individually and jointly
+   against the AR baseline.
+
+3. **Two h = 2 forecasting approaches** are compared: *direct*
+   (a model regressing employment two quarters ahead on information
+   available today) and *iterated* (applying the h = 1 model twice in
+   sequence). The Future survey asks about conditions *six months from
+   now*, which corresponds to two quarters forward, making h = 2
+   the natural horizon for those variables.
+
+A final section introduces the red / yellow / green zone classification
+framework that will govern how LEI results are communicated to business
+and policy audiences, replacing the point-forecast reporting used in
+the Hughes (2018) model.
+
+------------------------------------------------------------------------
+
+# Survey Data and Timing
+
+## The Eight Survey Dimensions
+
+The St. Cloud Area Business Survey is administered in the middle month
+of each quarter (February, May, August, November). Respondents evaluate
+eight dimensions of business activity:
+
+- **AQW** — difficulty attracting qualified workers
+- **CBA** — level of business activity for the company
+- **CE** — capital expenditures (equipment, machinery, structures)
+- **EEC** — employee compensation (wages and benefits)
+- **EES** — number of employees on payroll
+- **LWW** — length of the workweek
+- **NBA** — national business activity
+- **PP** — prices received for products
+
+Each dimension has two components. The **Current** assessment
+("over the last three months…") and the **Future** expectation
+("six months from now compared to today…"). Values are reported as
+net-balance diffusion indices: the percentage of respondents reporting
+an increase minus the percentage reporting a decrease. Positive values
+indicate net improvement; negative values indicate net deterioration.
+The net-balance formula differs from the ISM/PMI convention, which
+adds half the neutral-response share; the two are linearly related
+and the choice has no effect on regression coefficients, composite
+weights, or forecast errors.
+
+## Lag Alignment for Forecast Horizons
+
+The dependent variable is the quarter-over-quarter log difference of
+quarterly-average private employment, multiplied by 100:
+$d\_log\_avg[t] = 100 \times (\log \text{emp\_avg}[t] - \log \text{emp\_avg}[t-1])$.
+The h = 1 model predicts $d\_log\_avg[t]$ using information available
+through the end of quarter $t-1$. The h = 2 direct model predicts the
+same series using information available through the end of quarter
+$t-2$.
+
+The key timing observation involves the Future survey. A respondent
+completing the survey in quarter $t-2$ (e.g., May of year $y$) is asked
+about conditions *six months hence* — that is, November of year $y$,
+which is the middle month of quarter $t$. The Future survey from $t-2$
+therefore aligns *exactly* with the h = 2 forecast target (quarter $t$).
+For h = 1 (predicting quarter $t$ from information at $t-1$), the
+Future survey from $t-2$ is still the naturally aligned predictor: it
+was formed two quarters before the target, precisely spanning the
+six-month window it was designed to measure.
+
+In column notation, define lag-$k$ composites as the composite value $k$
+quarters prior to the current row. The lag choices used in this document
+are:
+
+| Survey block | h = 1 lag | h = 2 lag | Rationale |
+|---|---|---|---|
+| Current | L1 | L2 | Most recently available conditions at forecast origin |
+| Future  | L2 | L2 | FUTURE[t−2] naturally predicts Q_t at both horizons |
+
+An important consequence: Current and Future composites enter at the
+*same* lag (L2) for h = 2 direct, and the Future composite enters at
+the *same* lag (L2) for both h = 1 and h = 2. This means the FUTURE
+composite column does **not** need to be proxied in the second step of
+the iterated h = 2 forecast — its L2 value is fully observed before
+the forecast origin.
+
+------------------------------------------------------------------------
+
+# Data
+
+## Packages
+
+```{r load-packages}
+library(tidyverse)
+library(lubridate)
+library(broom)
+library(knitr)
+```
+
+## Employment: Quarterly Average Series
+
+```{r load-employment}
+emp_monthly <- read_csv("stc_private_employment.csv") |>
+  mutate(
+    date    = my(Date),
+    year    = year(date),
+    month   = month(date),
+    quarter = quarter(date)
+  )
+
+# Quarterly average: mean of three monthly CES observations per quarter
+emp_q_avg <- emp_monthly |>
+  mutate(
+    qdate = as.Date(paste(year, (quarter - 1) * 3 + 1, "01", sep = "-"))
+  ) |>
+  group_by(qdate, year, quarter) |>
+  summarise(
+    emp_avg  = mean(empces, na.rm = TRUE),
+    n_months = n(),
+    .groups  = "drop"
+  ) |>
+  filter(n_months == 3) |>
+  arrange(qdate) |>
+  mutate(
+    log_avg  = log(emp_avg),
+    dlog_avg = (log_avg - lag(log_avg)) * 100
+  )
+
+cat("Quarterly average series:",
+    format(min(emp_q_avg$qdate), "%B %Y"), "\u2013",
+    format(max(emp_q_avg$qdate), "%B %Y"), "\n")
+cat("Quarters:", nrow(emp_q_avg), "\n")
+```
+
+## Survey Data
+
+```{r load-survey}
+parse_qstr <- function(x) {
+  yr <- as.integer(substr(x, 1, 4))
+  q  <- as.integer(substr(x, 6, 6))
+  as.Date(paste(yr, (q - 1) * 3 + 1, "01", sep = "-"))
+}
+
+read_survey <- function(path) {
+  read_csv(path,
+           col_types = cols(.default = col_double(),
+                            `...1`   = col_character())) |>
+    dplyr::rename(qdate_str = `...1`) |>
+    dplyr::filter(!is.na(qdate_str), nchar(qdate_str) == 6) |>
+    dplyr::mutate(qdate = map_chr(qdate_str,
+                           ~as.character(parse_qstr(.x))) |> as.Date()) |>
+    dplyr::select(-qdate_str)
+}
+
+future_raw  <- read_survey("future_survey.csv")
+current_raw <- read_survey("current_survey.csv")
+
+survey_data <- dplyr::full_join(current_raw, future_raw, by = "qdate") |>
+  arrange(qdate)
+
+cat("Survey data:",
+    format(min(survey_data$qdate), "%B %Y"), "\u2013",
+    format(max(survey_data$qdate), "%B %Y"), "\n")
+```
+
+## Building the Analysis Dataset
+
+```{r define-var-names}
+current_vars <- c("AQW_CURRENT","CBA_CURRENT","CE_CURRENT","EEC_CURRENT",
+                  "EES_CURRENT","LWW_CURRENT","NBA_CURRENT","PP_CURRENT")
+future_vars  <- c("AQW_FUTURE","CBA_FUTURE","CE_FUTURE","EEC_FUTURE",
+                  "EES_FUTURE","LWW_FUTURE","NBA_FUTURE","PP_FUTURE")
+all_survey_vars <- c(current_vars, future_vars)
+```
+
+```{r build-base-data}
+base_data <- emp_q_avg |>
+  left_join(survey_data, by = "qdate") |>
+  arrange(qdate) |>
+  filter(qdate >= as.Date("2010-01-01")) |>
+  mutate(
+    # ── AR lags ───────────────────────────────────────────────────────
+    # h = 1 uses lags 1 and 4 of the dependent variable:
+    #   dlog_avg_l1 = dlog_avg[t-1]  (momentum, lag 1)
+    #   dlog_avg_l4 = dlog_avg[t-4]  (seasonality, lag 4)
+    #
+    # h = 2 DIRECT uses lags 2 and 5 (the same AR structure shifted
+    # one period back, since the information set is one quarter older):
+    #   dlog_avg_l2 = dlog_avg[t-2]  (lag 2)
+    #   dlog_avg_l5 = dlog_avg[t-5]  (lag 5)
+    dlog_avg_l1 = lag(dlog_avg, 1),
+    dlog_avg_l2 = lag(dlog_avg, 2),
+    dlog_avg_l4 = lag(dlog_avg, 4),
+    dlog_avg_l5 = lag(dlog_avg, 5),
+
+    # ── COVID structural break dummies ────────────────────────────────
+    pulse_2020q2 = as.integer(qdate == as.Date("2020-04-01")),
+    step_2020q2  = as.integer(qdate >= as.Date("2020-04-01"))
+  )
+
+cat("Analysis dataset:", nrow(base_data), "quarters (2010 Q1 onward)\n")
+```
+
+------------------------------------------------------------------------
+
+# Composite Index Construction
+
+## Standardization
+
+Each survey series is standardized using the mean and standard deviation
+computed on the **estimation period only** (2010 Q1 – 2021 Q4), then
+applied to the full series. This prevents the holdout period from
+informing the composite weights.
+
+```{r standardize}
+est_window <- base_data |>
+  filter(qdate >= as.Date("2010-01-01"),
+         qdate <= as.Date("2021-10-01"))
+
+# Compute scale parameters from estimation window
+scale_params <- map_dfr(all_survey_vars, function(v) {
+  tibble(variable = v,
+         mu    = mean(est_window[[v]], na.rm = TRUE),
+         sigma = sd(est_window[[v]],   na.rm = TRUE))
+})
+
+model_data <- base_data
+for (i in seq_len(nrow(scale_params))) {
+  v   <- scale_params$variable[i]
+  mu  <- scale_params$mu[i]
+  sig <- scale_params$sigma[i]
+  model_data[[paste0(v, "_z")]] <- (model_data[[v]] - mu) / sig
+}
+
+cat("Standardized", nrow(scale_params), "survey series",
+    "using 2010 Q1 \u2013 2021 Q4 scale parameters.\n")
+```
+
+## Equal-Weighted Composites
+
+```{r ew-composites}
+current_z <- paste0(current_vars, "_z")
+future_z  <- paste0(future_vars,  "_z")
+
+model_data <- model_data |>
+  rowwise() |>
+  mutate(
+    EW_CURRENT = mean(c_across(all_of(current_z)), na.rm = TRUE),
+    EW_FUTURE  = mean(c_across(all_of(future_z)),  na.rm = TRUE),
+    EW_ALL     = mean(c_across(all_of(c(current_z, future_z))),
+                      na.rm = TRUE)
+  ) |>
+  ungroup()
+```
+
+## PCA Composites
+
+PCA is fitted on the estimation period; scores for the holdout period
+are projected using the estimation-period rotation matrix. The sign of
+each PC1 is corrected so that positive values correspond to improving
+business conditions (positive correlation with the equal-weighted
+composite).
+
+```{r pca-composites}
+est_cur_mat <- model_data |>
+  filter(qdate <= as.Date("2021-10-01")) |>
+  select(all_of(current_z)) |> drop_na()
+
+est_fut_mat <- model_data |>
+  filter(qdate <= as.Date("2021-10-01")) |>
+  select(all_of(future_z)) |> drop_na()
+
+est_all_mat <- model_data |>
+  filter(qdate <= as.Date("2021-10-01")) |>
+  select(all_of(c(current_z, future_z))) |> drop_na()
+
+pca_cur <- prcomp(est_cur_mat, center = TRUE, scale. = FALSE)
+pca_fut <- prcomp(est_fut_mat, center = TRUE, scale. = FALSE)
+pca_all <- prcomp(est_all_mat, center = TRUE, scale. = FALSE)
+
+cat(sprintf(
+  "Variance explained by PC1:\n  Current: %.1f%%\n  Future:  %.1f%%\n  All:     %.1f%%\n",
+  summary(pca_cur)$importance[2,1]*100,
+  summary(pca_fut)$importance[2,1]*100,
+  summary(pca_all)$importance[2,1]*100
+))
+```
+
+```{r pca-loadings}
+bind_rows(
+  tibble(
+    Block     = "Current",
+    Dimension = c("Attract. qualified workers","Business activity",
+                  "Capital expenditures","Employee compensation",
+                  "Employees on payroll","Workweek length",
+                  "National business activity","Prices received"),
+    Loading   = pca_cur$rotation[,1]
+  ),
+  tibble(
+    Block     = "Future",
+    Dimension = c("Attract. qualified workers","Business activity",
+                  "Capital expenditures","Employee compensation",
+                  "Employees on payroll","Workweek length",
+                  "National business activity","Prices received"),
+    Loading   = pca_fut$rotation[,1]
+  )
+) |>
+  kable(digits = 3,
+        caption = "PC1 loadings for Current and Future survey blocks. Sign-correction applied in next step so positive PC1 = improving conditions.")
+```
+
+```{r pca-scores}
+flip_if_neg <- function(scores, reference) {
+  if (cor(scores, reference, use = "complete.obs") < 0) -scores else scores
+}
+
+score_cur <- predict(pca_cur, newdata = model_data[, current_z])[,1]
+score_fut <- predict(pca_fut, newdata = model_data[, future_z])[,1]
+score_all <- predict(pca_all,
+                     newdata = model_data[, c(current_z, future_z)])[,1]
+
+model_data <- model_data |>
+  mutate(
+    PC1_CURRENT = flip_if_neg(score_cur, EW_CURRENT),
+    PC1_FUTURE  = flip_if_neg(score_fut, EW_FUTURE),
+    PC1_ALL     = flip_if_neg(score_all, EW_ALL)
+  )
+```
+
+## Composite Lags
+
+All six composites receive L1 and L2 lags. The lag assignments for each
+horizon follow the timing framework in Section 2.2:
+
+- **h = 1**: Current composites at L1; Future composites at L2.
+- **h = 2 direct**: All composites at L2 (Current at L2 reflects the
+  two-quarter information gap; Future at L2 is naturally aligned).
+- **h = 2 iterated**: Uses the h = 1 formula. In Step 2 of the
+  iteration, Current L1 is proxied by L2 (most recently available);
+  Future L2 requires no substitution (already available at the
+  forecast origin).
+
+```{r composite-lags}
+composite_vars <- c("EW_CURRENT","EW_FUTURE","EW_ALL",
+                    "PC1_CURRENT","PC1_FUTURE","PC1_ALL")
+
+model_data <- model_data |>
+  mutate(across(all_of(composite_vars),
+                list(L1 = ~lag(., 1), L2 = ~lag(., 2)),
+                .names = "{.col}_{.fn}"))
+
+cat("Composite L1 and L2 lags computed for",
+    length(composite_vars), "series.\n")
+```
+```{r add-current-quarter}
+# Chunk: add-current-quarter
+# Q2 2026 has only one employment month so it is excluded from emp_q_avg.
+# This block appends a survey-only row so current-quarter composite
+# values are available for the h=2 iterated forecast.
+
+# Remove any existing Q2 2026 row to prevent duplicates on re-run
+model_data <- model_data |>
+  dplyr::filter(qdate != as.Date("2026-04-01"))
+
+# --- Step 1: Get Q2 2026 raw survey values ---
+q2_survey_raw <- survey_data |>
+  dplyr::filter(qdate == as.Date("2026-04-01"))
+
+# --- Step 2: Start from Q1 2026 row structure, update date and AR lags ---
+q2_survey_row <- model_data |>
+  dplyr::filter(qdate == as.Date("2026-01-01")) |>
+  dplyr::mutate(
+    qdate       = as.Date("2026-04-01"),
+    emp_avg     = NA_real_,
+    dlog_avg    = NA_real_,
+    dlog_avg_l1 = model_data |>
+      dplyr::filter(qdate == as.Date("2026-01-01")) |>
+      dplyr::pull(dlog_avg),
+    dlog_avg_l4 = model_data |>
+      dplyr::filter(qdate == as.Date("2025-04-01")) |>
+      dplyr::pull(dlog_avg)
+  )
+
+# --- Step 3: Standardize Q2 2026 survey values ---
+for (i in seq_len(nrow(scale_params))) {
+  v   <- scale_params$variable[i]
+  mu  <- scale_params$mu[i]
+  sig <- scale_params$sigma[i]
+  if (v %in% names(q2_survey_raw)) {
+    q2_survey_row[[paste0(v, "_z")]] <-
+      (as.numeric(q2_survey_raw[[v]]) - mu) / sig
+  }
+}
+
+# --- Step 4: Recompute EW composites ---
+q2_survey_row <- q2_survey_row |>
+  dplyr::rowwise() |>
+  dplyr::mutate(
+    EW_CURRENT = mean(dplyr::c_across(dplyr::all_of(current_z)), na.rm = TRUE),
+    EW_FUTURE  = mean(dplyr::c_across(dplyr::all_of(future_z)),  na.rm = TRUE),
+    EW_ALL     = mean(dplyr::c_across(
+      dplyr::all_of(c(current_z, future_z))), na.rm = TRUE)
+  ) |>
+  dplyr::ungroup()
+
+# --- Step 5: Compute PCA scores with same sign correction as original ---
+# Derive sign multipliers by checking correlation with EW composites
+sign_cur <- sign(cor(
+  predict(pca_cur,
+    newdata = model_data[!is.na(model_data$EW_CURRENT), current_z])[, 1],
+  model_data$EW_CURRENT[!is.na(model_data$EW_CURRENT)],
+  use = "complete.obs"
+))
+sign_fut <- sign(cor(
+  predict(pca_fut,
+    newdata = model_data[!is.na(model_data$EW_FUTURE), future_z])[, 1],
+  model_data$EW_FUTURE[!is.na(model_data$EW_FUTURE)],
+  use = "complete.obs"
+))
+sign_all <- sign(cor(
+  predict(pca_all,
+    newdata = model_data[
+      !is.na(model_data$EW_ALL), c(current_z, future_z)])[, 1],
+  model_data$EW_ALL[!is.na(model_data$EW_ALL)],
+  use = "complete.obs"
+))
+
+q2_survey_row <- q2_survey_row |>
+  dplyr::mutate(
+    PC1_CURRENT = sign_cur * as.numeric(
+      predict(pca_cur,
+              newdata = q2_survey_row[, current_z])[, 1]),
+    PC1_FUTURE  = sign_fut * as.numeric(
+      predict(pca_fut,
+              newdata = q2_survey_row[, future_z])[, 1]),
+    PC1_ALL     = sign_all * as.numeric(
+      predict(pca_all,
+              newdata = q2_survey_row[,
+                c(current_z, future_z)])[, 1])
+  )
+
+# --- Step 6: Pull L1 and L2 lags manually from existing rows ---
+q1_row <- model_data |> dplyr::filter(qdate == as.Date("2026-01-01"))
+q4_row <- model_data |> dplyr::filter(qdate == as.Date("2025-10-01"))
+
+composite_vars_all <- c("EW_CURRENT", "EW_FUTURE", "EW_ALL",
+                        "PC1_CURRENT", "PC1_FUTURE", "PC1_ALL")
+
+for (v in composite_vars_all) {
+  q2_survey_row[[paste0(v, "_L1")]] <- q1_row[[v]]
+  q2_survey_row[[paste0(v, "_L2")]] <- q4_row[[v]]
+}
+
+# --- Step 7: Bind into model_data ---
+model_data <- dplyr::bind_rows(model_data, q2_survey_row) |>
+  dplyr::arrange(qdate)
+
+cat("Q2 2026 survey row added. model_data now has", nrow(model_data), "rows.\n")
+cat("Q2 2026 composites:\n")
+model_data |>
+  dplyr::filter(qdate == as.Date("2026-04-01")) |>
+  dplyr::select(qdate, EW_CURRENT, EW_FUTURE, PC1_CURRENT, PC1_FUTURE) |>
+  print()
+
+```
+
+## Composite Time Series Plots
+
+```{r plot-ew, fig.cap="Equal-weighted standardized composites (Current and Future blocks), 2010 Q1 onward. Shaded region = COVID shock and recovery (2020 Q1 – 2021 Q4). The Future composite typically leads the Current composite at cyclical turning points, consistent with its six-month forward-looking design."}
+model_data |>
+  select(qdate, EW_CURRENT, EW_FUTURE) |>
+  pivot_longer(-qdate, names_to = "series", values_to = "value") |>
+  mutate(series = recode(series,
+                         EW_CURRENT = "Current (EW)",
+                         EW_FUTURE  = "Future (EW)")) |>
+  ggplot(aes(x = qdate, y = value, color = series)) +
+  annotate("rect",
+           xmin = as.Date("2020-01-01"), xmax = as.Date("2022-01-01"),
+           ymin = -Inf, ymax = Inf, alpha = 0.08, fill = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_line(linewidth = 0.9) +
+  scale_color_manual(values = c("Current (EW)" = "#2166ac",
+                                "Future (EW)"  = "#d6604d")) +
+  labs(title    = "Equal-Weighted Survey Composites",
+       subtitle = "Standardized net-balance indices. Zero = estimation-period mean. Shading = COVID period.",
+       x = NULL, y = "Standardized index", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+```{r plot-pca, fig.cap="First principal components for Current and Future survey blocks, sign-corrected so positive values = improving conditions. PC1 is interpreted as the dominant shared sentiment factor within each block."}
+model_data |>
+  select(qdate, PC1_CURRENT, PC1_FUTURE) |>
+  pivot_longer(-qdate, names_to = "series", values_to = "value") |>
+  mutate(series = recode(series,
+                         PC1_CURRENT = "Current (PC1)",
+                         PC1_FUTURE  = "Future (PC1)")) |>
+  ggplot(aes(x = qdate, y = value, color = series)) +
+  annotate("rect",
+           xmin = as.Date("2020-01-01"), xmax = as.Date("2022-01-01"),
+           ymin = -Inf, ymax = Inf, alpha = 0.08, fill = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_line(linewidth = 0.9) +
+  scale_color_manual(values = c("Current (PC1)" = "#2166ac",
+                                "Future (PC1)"  = "#d6604d")) +
+  labs(title    = "PCA First-Component Survey Composites",
+       subtitle = "Sign-aligned: positive = improving conditions.",
+       x = NULL, y = "PC1 score", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+------------------------------------------------------------------------
+
+# AR Benchmark: Quarterly Average Employment
+
+The AR baseline is the Phase 1 specification re-stated in the Phase 3
+column naming convention. Its coefficient estimates and out-of-sample
+performance are identical to Phase 1 except for the estimation window
+(2010 Q1 here vs. 2008 Q1 in Phase 1); the dependent variable and lag
+structure are unchanged. Phase 2 found no monthly indicator that
+consistently improved on this benchmark; it therefore carries forward
+as the Phase 3 baseline without modification.
+
+```{r ar-benchmark-h1}
+est_sample <- model_data |>
+  filter(qdate >= as.Date("2010-01-01"),
+         qdate <= as.Date("2021-10-01"))
+
+ar_h1 <- lm(dlog_avg ~ dlog_avg_l1 + dlog_avg_l4 +
+              pulse_2020q2 + step_2020q2,
+            data = est_sample)
+
+summary(ar_h1)
+```
+
+```{r ar-h1-table}
+tidy(ar_h1) |>
+  mutate(term = recode(term,
+    "(Intercept)" = "Intercept",
+    "dlog_avg_l1" = "AR lag 1 \u2014 prior quarter",
+    "dlog_avg_l4" = "AR lag 4 \u2014 one year prior",
+    "pulse_2020q2"= "Pulse: 2020 Q2",
+    "step_2020q2" = "Step: post-2020 Q2")) |>
+  select(Term = term, Estimate = estimate,
+         `Std. Error` = std.error,
+         `t value` = statistic, `Pr(>|t|)` = p.value) |>
+  kable(digits = 3,
+        caption = "AR(1,4) benchmark on quarterly-average employment. Estimation: 2010 Q1 \u2013 2021 Q4. This is the Phase 2 carry-forward baseline.")
+```
+
+```{r ar-benchmark-h2}
+# h = 2 direct baseline: same specification, deeper AR lags.
+# Lags 2 and 5 of the dependent variable replace lags 1 and 4,
+# reflecting that the information set is one quarter older.
+ar_h2 <- lm(dlog_avg ~ dlog_avg_l2 + dlog_avg_l5 +
+              pulse_2020q2 + step_2020q2,
+            data = est_sample)
+
+summary(ar_h2)
+```
+
+```{r ar-h2-table}
+tidy(ar_h2) |>
+  mutate(term = recode(term,
+    "(Intercept)" = "Intercept",
+    "dlog_avg_l2" = "AR lag 2 \u2014 two quarters prior",
+    "dlog_avg_l5" = "AR lag 5 \u2014 five quarters prior",
+    "pulse_2020q2"= "Pulse: 2020 Q2",
+    "step_2020q2" = "Step: post-2020 Q2")) |>
+  select(Term = term, Estimate = estimate,
+         `Std. Error` = std.error,
+         `t value` = statistic, `Pr(>|t|)` = p.value) |>
+  kable(digits = 3,
+        caption = "AR(2,5) baseline for h = 2 direct forecasting. Estimation: 2010 Q1 \u2013 2021 Q4.")
+```
+
+------------------------------------------------------------------------
+
+# Composite Model Testing
+
+## Recursive Holdout Functions
+
+```{r recursive-holdout-fn}
+# General recursive holdout for any pre-computed formula.
+recursive_holdout <- function(data, formula_chr,
+                               holdout_start = as.Date("2022-01-01"),
+                               min_train     = 20) {
+  fmla      <- as.formula(formula_chr)
+  depvar    <- all.vars(fmla)[1]
+  pred_cols <- all.vars(fmla)[-1]
+
+  holdout_dates <- data |>
+    filter(qdate >= holdout_start, !is.na(.data[[depvar]])) |>
+    pull(qdate)
+
+  map_dfr(holdout_dates, function(fd) {
+    train <- data |>
+      filter(qdate < fd) |>
+      drop_na(any_of(c(depvar, pred_cols)))
+    if (nrow(train) < min_train) return(NULL)
+    tryCatch({
+      mod  <- lm(fmla, data = train)
+      newr <- data |> filter(qdate == fd)
+      pred <- predict(mod, newdata = newr, se.fit = TRUE)
+      tibble(qdate    = fd,
+             actual   = newr[[depvar]],
+             forecast = as.numeric(pred$fit),
+             se_fit   = as.numeric(pred$se.fit),
+             error    = actual - as.numeric(pred$fit))
+    }, error = function(e) NULL)
+  })
+}
+```
+
+```{r iterated-h2-fn}
+# Two-step iterated h = 2 holdout evaluation.
+#
+# At each holdout target date fd (= quarter t):
+#
+#   Training: h = 1 model fitted on rows with qdate <= t-2
+#             (the forecast origin is two quarters before the target)
+#
+#   Step 1: forecast dlog_avg[t-1] using the data row at t-1.
+#     That row holds dlog_avg_l1[t-1] = dlog_avg[t-2]  (training data) ✓
+#     and composite_L2[t-1] = composite[t-3]             (training data) ✓
+#     and composite_L1[t-1] = composite[t-2]             (training data) ✓
+#
+#   Step 2: forecast dlog_avg[t] using the row at t, modified:
+#     dlog_avg_l1  → replaced with yhat_step1 (not yet observed)
+#     CURRENT_L1   → replaced with CURRENT_L2 of the same row
+#                    (proxy: use composite from t-2 instead of unknown t-1)
+#     FUTURE_L2    → NOT replaced (FUTURE[t-2] is in the training window) ✓
+#
+# current_l1_cols: composite column names in the formula that end in _L1
+#                  and are CURRENT-block predictors (need proxy substitution).
+
+iterated_h2_holdout <- function(data, formula_h1_chr,
+                                 current_l1_cols,
+                                 holdout_start = as.Date("2022-01-01"),
+                                 min_train     = 20) {
+  fmla      <- as.formula(formula_h1_chr)
+  depvar    <- all.vars(fmla)[1]
+  pred_cols <- all.vars(fmla)[-1]
+
+  holdout_dates <- data |>
+    filter(qdate >= holdout_start, !is.na(.data[[depvar]])) |>
+    pull(qdate)
+
+  map_dfr(holdout_dates, function(fd) {
+    t        <- fd - months(6)    # forecast origin (two quarters back)
+    t_plus1  <- fd - months(3)    # intermediate step target
+
+    train <- data |>
+      filter(qdate <= t) |>
+      drop_na(any_of(c(depvar, pred_cols)))
+    if (nrow(train) < min_train) return(NULL)
+
+    tryCatch({
+      mod <- lm(fmla, data = train)
+
+      # Step 1: forecast dlog_avg at t+1 (row t+1 has correct predictors from t)
+      row_s1 <- data |> filter(qdate == t_plus1)
+      if (nrow(row_s1) == 0) return(NULL)
+      yhat_s1 <- as.numeric(predict(mod, newdata = row_s1))
+
+      # Step 2: forecast dlog_avg at t+2 = fd
+      row_s2 <- data |> filter(qdate == fd)
+      if (nrow(row_s2) == 0) return(NULL)
+      row_mod <- row_s2
+
+      # Substitute AR lag-1 with iterated forecast
+      row_mod[["dlog_avg_l1"]] <- yhat_s1
+
+      # Substitute CURRENT_L1 (= CURRENT[t+1], unknown) with CURRENT_L2 (= CURRENT[t])
+      for (col_l1 in current_l1_cols) {
+        col_l2 <- sub("_L1$", "_L2", col_l1)
+        if (col_l2 %in% names(row_mod))
+          row_mod[[col_l1]] <- row_mod[[col_l2]]
+      }
+      # FUTURE_L2 is NOT substituted: FUTURE[t-2] is available at forecast origin t-2 ✓
+
+      yhat_s2 <- as.numeric(predict(mod, newdata = row_mod))
+      tibble(qdate    = fd,
+             actual   = row_s2[[depvar]],
+             forecast = yhat_s2,
+             error    = actual - yhat_s2)
+    }, error = function(e) NULL)
+  })
+}
+```
+
+## Baseline Holdout RMSE
+
+```{r baselines}
+h1_base  <- "dlog_avg ~ dlog_avg_l1 + dlog_avg_l4 + pulse_2020q2 + step_2020q2"
+h2d_base <- "dlog_avg ~ dlog_avg_l2 + dlog_avg_l5 + pulse_2020q2 + step_2020q2"
+
+bmark_h1  <- recursive_holdout(model_data, h1_base)
+bmark_h2d <- recursive_holdout(model_data, h2d_base)
+bmark_h2i <- iterated_h2_holdout(model_data, h1_base,
+                                  current_l1_cols = character(0))
+
+bmark_h1_rmse  <- sqrt(mean(bmark_h1$error^2,  na.rm = TRUE))
+bmark_h2d_rmse <- sqrt(mean(bmark_h2d$error^2, na.rm = TRUE))
+bmark_h2i_rmse <- sqrt(mean(bmark_h2i$error^2, na.rm = TRUE))
+
+cat(sprintf(
+  "AR benchmark holdout RMSE (2022 Q1 onward):\n  h=1:          %.4f\n  h=2 direct:   %.4f\n  h=2 iterated: %.4f\n",
+  bmark_h1_rmse, bmark_h2d_rmse, bmark_h2i_rmse
+))
+```
+
+## Composite Specifications
+
+```{r composite-specs}
+# h = 1: Current at L1, Future at L2 (natural alignment both blocks)
+h1_specs <- list(
+  "EW Current (L1)"  = paste(h1_base, "+ EW_CURRENT_L1"),
+  "EW Future (L2)"   = paste(h1_base, "+ EW_FUTURE_L2"),
+  "EW All (L1)"      = paste(h1_base, "+ EW_ALL_L1"),
+  "PC1 Current (L1)" = paste(h1_base, "+ PC1_CURRENT_L1"),
+  "PC1 Future (L2)"  = paste(h1_base, "+ PC1_FUTURE_L2"),
+  "PC1 All (L1)"     = paste(h1_base, "+ PC1_ALL_L1")
+)
+
+# h = 2 direct: all composites at L2
+h2d_specs <- list(
+  "EW Current (L2)"  = paste(h2d_base, "+ EW_CURRENT_L2"),
+  "EW Future (L2)"   = paste(h2d_base, "+ EW_FUTURE_L2"),
+  "EW All (L2)"      = paste(h2d_base, "+ EW_ALL_L2"),
+  "PC1 Current (L2)" = paste(h2d_base, "+ PC1_CURRENT_L2"),
+  "PC1 Future (L2)"  = paste(h2d_base, "+ PC1_FUTURE_L2"),
+  "PC1 All (L2)"     = paste(h2d_base, "+ PC1_ALL_L2")
+)
+
+# h = 2 iterated: uses h = 1 formula.
+# Only CURRENT_L1 columns need substitution in Step 2;
+# FUTURE_L2 columns do not (already in training window).
+h2i_specs <- list(
+  "EW Current"  = list(formula = paste(h1_base, "+ EW_CURRENT_L1"),
+                       cur_l1  = "EW_CURRENT_L1"),
+  "EW Future"   = list(formula = paste(h1_base, "+ EW_FUTURE_L2"),
+                       cur_l1  = character(0)),       # no substitution needed
+  "EW All"      = list(formula = paste(h1_base, "+ EW_ALL_L1"),
+                       cur_l1  = "EW_ALL_L1"),
+  "PC1 Current" = list(formula = paste(h1_base, "+ PC1_CURRENT_L1"),
+                       cur_l1  = "PC1_CURRENT_L1"),
+  "PC1 Future"  = list(formula = paste(h1_base, "+ PC1_FUTURE_L2"),
+                       cur_l1  = character(0)),       # no substitution needed
+  "PC1 All"     = list(formula = paste(h1_base, "+ PC1_ALL_L1"),
+                       cur_l1  = "PC1_ALL_L1")
+)
+
+cat("Specifications defined:",
+    length(h1_specs), "for h=1,",
+    length(h2d_specs), "for h=2 direct,",
+    length(h2i_specs), "for h=2 iterated.\n")
+```
+
+## h = 1 Screening
+
+```{r h1-screen, cache=FALSE}
+h1_results <- map_dfr(names(h1_specs), function(label) {
+  res  <- recursive_holdout(model_data, h1_specs[[label]])
+  rmse <- sqrt(mean(res$error^2, na.rm = TRUE))
+  tibble(Composite = label,
+         N    = nrow(drop_na(res, error)),
+         RMSE = round(rmse, 4),
+         MAE  = round(mean(abs(res$error), na.rm = TRUE), 4),
+         `vs. Benchmark (%)` = round((rmse/bmark_h1_rmse - 1)*100, 1))
+}) |> arrange(`vs. Benchmark (%)`)
+```
+
+```{r h1-screen-table}
+bind_rows(
+  tibble(Composite = "AR benchmark",
+         N = nrow(drop_na(bmark_h1, error)),
+         RMSE = round(bmark_h1_rmse, 4),
+         MAE  = round(mean(abs(bmark_h1$error), na.rm=TRUE), 4),
+         `vs. Benchmark (%)` = 0.0),
+  h1_results
+) |>
+  kable(digits = c(0,0,4,4,1),
+        caption = paste0("h = 1 composite screening (2022 Q1 onward). ",
+                         "Negative percentages indicate improvement over AR benchmark. ",
+                         "Sorted best to worst below benchmark row."))
+```
+
+## h = 2 Direct Screening
+
+```{r h2d-screen, cache=FALSE}
+h2d_results <- map_dfr(names(h2d_specs), function(label) {
+  res  <- recursive_holdout(model_data, h2d_specs[[label]])
+  rmse <- sqrt(mean(res$error^2, na.rm = TRUE))
+  tibble(Composite = label,
+         N    = nrow(drop_na(res, error)),
+         RMSE = round(rmse, 4),
+         MAE  = round(mean(abs(res$error), na.rm = TRUE), 4),
+         `vs. Benchmark (%)` = round((rmse/bmark_h2d_rmse - 1)*100, 1))
+}) |> arrange(`vs. Benchmark (%)`)
+```
+
+```{r h2d-screen-table}
+bind_rows(
+  tibble(Composite = "AR benchmark \u2014 direct",
+         N = nrow(drop_na(bmark_h2d, error)),
+         RMSE = round(bmark_h2d_rmse, 4),
+         MAE  = round(mean(abs(bmark_h2d$error), na.rm=TRUE), 4),
+         `vs. Benchmark (%)` = 0.0),
+  h2d_results
+) |>
+  kable(digits = c(0,0,4,4,1),
+        caption = paste0("h = 2 DIRECT composite screening. All composites at lag 2. ",
+                         "The Future composite at L2 has exact six-month alignment with the forecast target."))
+```
+
+## h = 2 Iterated Screening
+
+```{r h2i-screen, cache=FALSE}
+h2i_results <- map_dfr(names(h2i_specs), function(label) {
+  spec <- h2i_specs[[label]]
+  res  <- iterated_h2_holdout(model_data,
+                               formula_h1_chr  = spec$formula,
+                               current_l1_cols = spec$cur_l1)
+  rmse <- sqrt(mean(res$error^2, na.rm = TRUE))
+  tibble(Composite = label,
+         N    = nrow(drop_na(res, error)),
+         RMSE = round(rmse, 4),
+         MAE  = round(mean(abs(res$error), na.rm = TRUE), 4),
+         `vs. Benchmark (%)` = round((rmse/bmark_h2i_rmse - 1)*100, 1))
+}) |> arrange(`vs. Benchmark (%)`)
+```
+
+```{r h2i-screen-table}
+bind_rows(
+  tibble(Composite = "AR benchmark \u2014 iterated",
+         N = nrow(drop_na(bmark_h2i, error)),
+         RMSE = round(bmark_h2i_rmse, 4),
+         MAE  = round(mean(abs(bmark_h2i$error), na.rm=TRUE), 4),
+         `vs. Benchmark (%)` = 0.0),
+  h2i_results
+) |>
+  kable(digits = c(0,0,4,4,1),
+        caption = paste0("h = 2 ITERATED composite screening. Uses h = 1 formula applied twice. ",
+                         "Current_L1 is proxied by Current_L2 in Step 2; Future_L2 needs no substitution."))
+```
+
+## Direct vs. Iterated Comparison at h = 2
+
+```{r direct-vs-iter}
+h2_compare <- full_join(
+  h2d_results |> 
+    mutate(Composite = str_remove(Composite, " \\(L[0-9]\\)")) |>
+    select(Composite, RMSE_direct = RMSE,
+                         `Direct vs. Bmark (%)` = `vs. Benchmark (%)`),
+  h2i_results |> 
+    mutate(Composite = str_remove(Composite, " \\(L[0-9]\\)")) |>
+    select(Composite, RMSE_iter = RMSE,
+                         `Iter. vs. Bmark (%)` = `vs. Benchmark (%)`),
+  by = "Composite"
+) |>
+  mutate(`Direct vs. Iter. (%)` =
+           round((RMSE_direct / RMSE_iter - 1)*100, 1))
+
+h2_compare |>
+  kable(digits = c(0,4,1,4,1,1),
+        caption = paste0("h = 2: direct vs. iterated by composite. ",
+                         "Each is benchmarked against its own no-survey baseline. ",
+                         "'Direct vs. Iter.': negative = direct is better."))
+```
+
+------------------------------------------------------------------------
+
+# Selected Model Evaluation
+
+## Selection
+
+```{r select-models}
+best_h1  <- h1_results  |> slice_min(`vs. Benchmark (%)`, n=1, with_ties=FALSE)
+best_h2d <- h2d_results |> slice_min(`vs. Benchmark (%)`, n=1, with_ties=FALSE)
+best_h2i <- h2i_results |> slice_min(`vs. Benchmark (%)`, n=1, with_ties=FALSE)
+
+cat("Best h=1: ",  best_h1$Composite,
+    sprintf("(%.1f%% vs. benchmark)\n", best_h1$`vs. Benchmark (%)`))
+cat("Best h=2 direct: ", best_h2d$Composite,
+    sprintf("(%.1f%% vs. benchmark)\n", best_h2d$`vs. Benchmark (%)`))
+cat("Best h=2 iterated:", best_h2i$Composite,
+    sprintf("(%.1f%% vs. benchmark)\n", best_h2i$`vs. Benchmark (%)`))
+
+h1_formula_sel  <- h1_specs[[best_h1$Composite]]
+h2d_formula_sel <- h2d_specs[[best_h2d$Composite]]
+h2i_spec_sel    <- h2i_specs[[best_h2i$Composite]]
+```
+
+## In-Sample Coefficient Tables
+
+```{r insample-h1}
+mod_h1  <- lm(as.formula(h1_formula_sel),  data = est_sample)
+summary(mod_h1)
+```
+
+```{r insample-h2d}
+mod_h2d <- lm(as.formula(h2d_formula_sel), data = est_sample)
+summary(mod_h2d)
+```
+
+## Full Recursive Evaluation
+
+```{r full-recursive-fn}
+recursive_full <- function(data, formula_chr,
+                            start_date = "2015-01-01",
+                            min_train  = 20) {
+  fmla      <- as.formula(formula_chr)
+  depvar    <- all.vars(fmla)[1]
+  pred_cols <- all.vars(fmla)[-1]
+
+  all_dates <- data |>
+    filter(qdate >= as.Date(start_date),
+           !is.na(.data[[depvar]])) |>
+    pull(qdate)
+
+  map_dfr(all_dates, function(fd) {
+    train <- data |>
+      filter(qdate < fd) |>
+      drop_na(any_of(c(depvar, pred_cols)))
+    if (nrow(train) < min_train) return(NULL)
+    tryCatch({
+      mod    <- lm(fmla, data = train)
+      newr   <- data |> filter(qdate == fd)
+      pred   <- predict(mod, newdata = newr, se.fit = TRUE)
+      prior_emp <- data |>
+        filter(qdate < fd, !is.na(emp_avg)) |>
+        slice_tail(n=1) |> pull(emp_avg)
+      fcst <- as.numeric(pred$fit)
+      tibble(
+        qdate           = fd,
+        actual_dlog     = newr[[depvar]],
+        actual_emp      = newr$emp_avg,
+        forecast_dlog   = fcst,
+        se_dlog         = as.numeric(pred$se.fit),
+        prior_emp       = prior_emp,
+        forecast_dlevel = prior_emp * exp(fcst/100) - prior_emp,
+        actual_dlevel   = newr$emp_avg - prior_emp,
+        error_dlog      = newr[[depvar]] - fcst,
+        error_dlevel    = (newr$emp_avg - prior_emp) -
+                          (prior_emp * exp(fcst/100) - prior_emp)
+      )
+    }, error = function(e) NULL)
+  }) |>
+    mutate(period = case_when(
+      qdate <  as.Date("2020-01-01")                                  ~ "Pre-COVID (through 2019)",
+      qdate >= as.Date("2020-01-01") & qdate < as.Date("2022-01-01") ~ "COVID Shock & Recovery (2020\u20132021)",
+      qdate >= as.Date("2022-01-01")                                  ~ "Post-Recovery Holdout (2022 onward)"
+    ))
+}
+```
+
+```{r run-full}
+rec_h1  <- recursive_full(model_data, h1_formula_sel)
+rec_h2d <- recursive_full(model_data, h2d_formula_sel)
+cat("Full recursive obs: h=1 =", nrow(rec_h1),
+    "| h=2 direct =", nrow(rec_h2d), "\n")
+```
+```{r}
+# Full recursive iterated h=2 evaluation in job units
+# Extends iterated_h2_holdout back to 2015 Q1 to match the other full-window evaluations
+
+iterated_h2_full <- function(data, formula_h1_chr, current_l1_cols,
+                              start_date = "2015-01-01", min_train = 20) {
+  fmla      <- as.formula(formula_h1_chr)
+  depvar    <- all.vars(fmla)[1]
+  pred_cols <- all.vars(fmla)[-1]
+
+  all_dates <- data |>
+    filter(qdate >= as.Date(start_date), !is.na(.data[[depvar]])) |>
+    pull(qdate)
+
+  map_dfr(all_dates, function(fd) {
+    t       <- fd - months(6)
+    t_plus1 <- fd - months(3)
+
+    train <- data |>
+      filter(qdate <= t) |>
+      drop_na(any_of(c(depvar, pred_cols)))
+    if (nrow(train) < min_train) return(NULL)
+
+    tryCatch({
+      mod    <- lm(fmla, data = train)
+      row_s1 <- data |> filter(qdate == t_plus1)
+      if (nrow(row_s1) == 0) return(NULL)
+      yhat_s1 <- as.numeric(predict(mod, newdata = row_s1))
+
+      row_s2  <- data |> filter(qdate == fd)
+      if (nrow(row_s2) == 0) return(NULL)
+      row_mod <- row_s2
+      row_mod[["dlog_avg_l1"]] <- yhat_s1
+      for (col_l1 in current_l1_cols) {
+        col_l2 <- sub("_L1$", "_L2", col_l1)
+        if (col_l2 %in% names(row_mod))
+          row_mod[[col_l1]] <- row_mod[[col_l2]]
+      }
+
+      yhat_s2   <- as.numeric(predict(mod, newdata = row_mod))
+      prior_emp <- data |>
+        filter(qdate < fd, !is.na(emp_avg)) |>
+        slice_tail(n = 1) |> pull(emp_avg)
+
+      tibble(
+        qdate           = fd,
+        actual_dlog     = row_s2[[depvar]],
+        actual_emp      = row_s2$emp_avg,
+        forecast_dlog   = yhat_s2,
+        prior_emp       = prior_emp,
+        forecast_dlevel = prior_emp * exp(yhat_s2 / 100) - prior_emp,
+        actual_dlevel   = row_s2$emp_avg - prior_emp,
+        error_dlog      = row_s2[[depvar]] - yhat_s2,
+        error_dlevel    = (row_s2$emp_avg - prior_emp) -
+                          (prior_emp * exp(yhat_s2 / 100) - prior_emp)
+      )
+    }, error = function(e) NULL)
+  }) |>
+    mutate(period = case_when(
+      qdate <  as.Date("2020-01-01")                                  ~ "Pre-COVID (through 2019)",
+      qdate >= as.Date("2020-01-01") & qdate < as.Date("2022-01-01") ~ "COVID Shock & Recovery (2020\u20132021)",
+      qdate >= as.Date("2022-01-01")                                  ~ "Post-Recovery Holdout (2022 onward)"
+    ))
+}
+
+rec_h2i <- iterated_h2_full(
+  model_data,
+  formula_h1_chr  = h2i_spec_sel$formula,
+  current_l1_cols = h2i_spec_sel$cur_l1
+)
+cat("h=2 iterated full recursive obs:", nrow(rec_h2i), "\n")
+```
+
+
+```{r acc-h1}
+acc_h1 <- bind_rows(
+  rec_h1 |> drop_na(error_dlevel) |>
+    group_by(Period = period) |>
+    summarise(N = n(),
+              `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)),0),
+              `MAE (jobs)`  = round(mean(abs(error_dlevel)),0),
+              `Bias (jobs)` = round(mean(error_dlevel),0),
+              .groups="drop"),
+  rec_h1 |> drop_na(error_dlevel) |>
+    summarise(Period="Overall", N=n(),
+              `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)),0),
+              `MAE (jobs)`  = round(mean(abs(error_dlevel)),0),
+              `Bias (jobs)` = round(mean(error_dlevel),0))
+)
+acc_h1 |>
+  kable(align=c("l","r","r","r","r"),
+        caption=paste0("h = 1 selected model: recursive accuracy by sub-period (jobs). ",
+                       "Post-Recovery Holdout is the formal out-of-sample period."))
+```
+
+```{r acc-h2d}
+acc_h2d <- bind_rows(
+  rec_h2d |> drop_na(error_dlevel) |>
+    group_by(Period = period) |>
+    summarise(N = n(),
+              `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)),0),
+              `MAE (jobs)`  = round(mean(abs(error_dlevel)),0),
+              `Bias (jobs)` = round(mean(error_dlevel),0),
+              .groups="drop"),
+  rec_h2d |> drop_na(error_dlevel) |>
+    summarise(Period="Overall", N=n(),
+              `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)),0),
+              `MAE (jobs)`  = round(mean(abs(error_dlevel)),0),
+              `Bias (jobs)` = round(mean(error_dlevel),0))
+)
+acc_h2d |>
+  kable(align=c("l","r","r","r","r"),
+        caption="h = 2 DIRECT selected model: recursive accuracy by sub-period (jobs).")
+```
+
+```{r}
+bind_rows(
+  rec_h2i |> drop_na(error_dlevel) |>
+    group_by(Period = period) |>
+    summarise(N = n(),
+              `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)), 0),
+              `MAE (jobs)`  = round(mean(abs(error_dlevel)), 0),
+              `Bias (jobs)` = round(mean(error_dlevel), 0),
+              .groups = "drop"),
+  rec_h2i |> drop_na(error_dlevel) |>
+    summarise(Period = "Overall", N = n(),
+              `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)), 0),
+              `MAE (jobs)`  = round(mean(abs(error_dlevel)), 0),
+              `Bias (jobs)` = round(mean(error_dlevel), 0))
+) |>
+  kable(align = c("l","r","r","r","r"),
+        caption = "h = 2 ITERATED selected model (PC1 Current): recursive accuracy by sub-period (jobs).")
+```
+
+
+```{r plots-h1, fig.cap="h = 1 selected model: recursive forecasts vs. actuals (employment level changes). Band = ±1 forecast SE. Dashed vertical line = holdout start."}
+rec_h1 |>
+  drop_na(actual_dlevel, forecast_dlevel) |>
+  mutate(se_lev = prior_emp*(se_dlog/100),
+         lo=forecast_dlevel-se_lev, hi=forecast_dlevel+se_lev) |>
+  ggplot(aes(x=qdate)) +
+  geom_hline(yintercept=0, linetype="dotted", color="gray60") +
+  geom_ribbon(aes(ymin=lo,ymax=hi), fill="#2166ac", alpha=0.15) +
+  geom_line(aes(y=actual_dlevel,   color="Actual"),   linewidth=0.9) +
+  geom_line(aes(y=forecast_dlevel, color="Forecast"), linewidth=0.9,
+            linetype="dashed") +
+  geom_vline(xintercept=as.Date("2022-01-01"),
+             linetype="dashed", color="gray40", linewidth=0.7) +
+  scale_color_manual(values=c(Actual="#2166ac",Forecast="#d6604d")) +
+  scale_y_continuous(labels=scales::comma) +
+  labs(title=paste("Phase 3 (h=1):", best_h1$Composite),
+       subtitle="Q-o-Q employment change (jobs). Band = \u00b11 SE.",
+       x=NULL, y="Jobs vs. prior quarter", color=NULL) +
+  theme_minimal(base_size=12) + theme(legend.position="bottom")
+```
+
+```{r plots-h2d, fig.cap="h = 2 DIRECT selected model: recursive two-quarter-ahead forecasts vs. actuals."}
+rec_h2d |>
+  drop_na(actual_dlevel, forecast_dlevel) |>
+  mutate(se_lev = prior_emp*(se_dlog/100),
+         lo=forecast_dlevel-se_lev, hi=forecast_dlevel+se_lev) |>
+  ggplot(aes(x=qdate)) +
+  geom_hline(yintercept=0, linetype="dotted", color="gray60") +
+  geom_ribbon(aes(ymin=lo,ymax=hi), fill="#4dac26", alpha=0.15) +
+  geom_line(aes(y=actual_dlevel,   color="Actual"),   linewidth=0.9) +
+  geom_line(aes(y=forecast_dlevel, color="Forecast"), linewidth=0.9,
+            linetype="dashed") +
+  geom_vline(xintercept=as.Date("2022-01-01"),
+             linetype="dashed", color="gray40", linewidth=0.7) +
+  scale_color_manual(values=c(Actual="#4dac26",Forecast="#d6604d")) +
+  scale_y_continuous(labels=scales::comma) +
+  labs(title=paste("Phase 3 (h=2 direct):", best_h2d$Composite),
+       subtitle="Two-quarter-ahead employment change (jobs). Band = \u00b11 SE.",
+       x=NULL, y="Jobs vs. prior quarter", color=NULL) +
+  theme_minimal(base_size=12) + theme(legend.position="bottom")
+```
+
+## Residual Diagnostics
+
+```{r diag-h1, fig.cap="Regression diagnostics: h=1 selected model, 2010 Q1 – 2021 Q4."}
+par(mfrow=c(2,2)); plot(mod_h1,which=1:4); par(mfrow=c(1,1))
+```
+
+```{r acf-h1, fig.cap="ACF and PACF of h=1 in-sample residuals. Significant remaining autocorrelation would indicate incomplete AR structure."}
+par(mfrow=c(1,2))
+acf(residuals(mod_h1),  main="ACF \u2014 h=1 residuals", lag.max=12)
+pacf(residuals(mod_h1), main="PACF \u2014 h=1 residuals", lag.max=12)
+par(mfrow=c(1,1))
+```
+
+```{r diag-h2d, fig.cap="Regression diagnostics: h=2 direct selected model."}
+par(mfrow=c(2,2)); plot(mod_h2d,which=1:4); par(mfrow=c(1,1))
+```
+
+------------------------------------------------------------------------
+
+# Cross-Phase Comparison
+
+```{r cross-phase}
+hold_rmse_jobs <- function(rec) {
+  rec |> filter(qdate >= as.Date("2022-01-01")) |>
+    drop_na(error_dlevel) |>
+    summarise(rmse = round(sqrt(mean(error_dlevel^2)),0)) |>
+    pull(rmse)
+}
+
+rec_bmark_full <- recursive_full(model_data, h1_base)
+p3_h1_rmse     <- hold_rmse_jobs(rec_h1)
+p3_h2d_rmse    <- hold_rmse_jobs(rec_h2d)
+
+tribble(
+  ~Phase, ~Model, ~Horizon, ~`Holdout RMSE (jobs)`,
+  "Phase 1 / AR baseline",
+    "AR(1,4) + COVID dummies", "h=1", hold_rmse_jobs(rec_bmark_full),
+  "Phase 2",
+    "AR benchmark carried forward (incorporations: null result)", "h=1", hold_rmse_jobs(rec_bmark_full),
+  "Phase 3",
+    paste("AR +", best_h1$Composite), "h=1", p3_h1_rmse,
+  "Phase 3",
+    paste("AR +", best_h2d$Composite, "(direct)"), "h=2", p3_h2d_rmse
+) |>
+  kable(caption=paste0("Holdout-period (2022 Q1 onward) RMSE comparison across phases (jobs). ",
+                       "All models on quarterly-average employment basis."))
+```
+
+------------------------------------------------------------------------
+
+# Red / Yellow / Green Zone Classification
+
+## Framework
+
+The LEI is transitioning from a single-number point forecast to a
+three-zone classification of regional economic conditions. This change
+responds to the forecast accuracy deterioration documented across all
+three phases and reflects a judgment that communicating directional
+confidence is more useful to business and policy audiences than
+communicating a precise (and imprecisely estimated) employment count.
+
+The three zones, defined in terms of year-over-year employment growth,
+are:
+
+- **Green (expansion):** year-over-year employment growth above +0.5%.
+  Historically approximately 76% of quarters between 2011 and 2025.
+- **Yellow (flat / ambiguous):** year-over-year growth between −0.5%
+  and +0.5%. Zero is likely within this band but need not be centered
+  on it. Historically approximately 15% of quarters.
+- **Red (contraction / deterioration):** year-over-year growth below
+  −0.5%. Historically approximately 9% of quarters.
+
+These historical frequencies reflect the DEED data as of the analysis
+period noted above and should be re-verified after each major data
+revision.
+
+## From Quarterly Forecasts to Annual Growth
+
+The model produces quarter-over-quarter log-difference forecasts
+(`dlog_avg`, × 100). The relationship to year-over-year growth is:
+
+$$\text{YoY}_t = \frac{1}{100}\sum_{j=0}^{3} \textit{dlog\_avg}[t-j]$$
+
+where the sum accumulates four quarterly log differences. At forecast
+time (end of quarter $t-1$), three of these four terms are observed:
+$dlog\_avg[t-1]$, $dlog\_avg[t-2]$, $dlog\_avg[t-3]$. The LEI h = 1
+model forecasts the fourth term, $dlog\_avg[t]$.
+
+The year-over-year growth forecast is therefore:
+
+$$\widehat{\text{YoY}}_t = \frac{1}{100}\Bigl(\hat{d}_t + dlog\_avg[t-1] + dlog\_avg[t-2] + dlog\_avg[t-3]\Bigr)$$
+
+where $\hat{d}_t$ is the model's h = 1 point forecast. The three
+observed terms anchor the zone assessment; the forecast term shifts it.
+
+## Zone Thresholds in Quarterly Terms
+
+The ±0.5% annual thresholds translate to quarterly thresholds. If growth
+were uniform across the four quarters, the quarterly contribution to
+breach a ±0.5% annual threshold would be ±0.125 percentage points. In
+practice, the quarterly threshold that separates green from yellow
+depends on the sum of the three already-observed quarters. The relevant
+quantity for zone classification is not the quarterly forecast in
+isolation but the forecasted annual growth $\widehat{\text{YoY}}_t$.
+
+## Zone Probabilities from the Forecast Distribution
+
+The point forecast $\hat{d}_t$ is subject to forecast error $\varepsilon
+= dlog\_avg[t] - \hat{d}_t$. The empirical distribution of recursive
+forecast errors, computed over the full evaluation window, serves as the
+calibration distribution. Let $\mu_\varepsilon$ and $\sigma_\varepsilon$
+denote the mean bias and standard deviation of those errors.
+
+Given the forecasted annual growth $\widehat{\text{YoY}}_t$ and the
+error propagated to the annual scale ($\sigma_{\text{YoY}} \approx
+\sigma_\varepsilon / 100$, assuming the three observed terms are
+measured without error), the zone probabilities under a normal
+approximation are:
+
+$$P(\text{Green}) = 1 - \Phi\!\left(\frac{0.005 - \widehat{\text{YoY}}_t - \mu_\varepsilon/100}{\sigma_\varepsilon/100}\right)$$
+
+$$P(\text{Red}) = \Phi\!\left(\frac{-0.005 - \widehat{\text{YoY}}_t - \mu_\varepsilon/100}{\sigma_\varepsilon/100}\right)$$
+
+$$P(\text{Yellow}) = 1 - P(\text{Green}) - P(\text{Red})$$
+
+where $\Phi$ is the standard normal CDF. The 0.005 values are the ±0.5%
+annual thresholds in fractional (not percentage-point) terms.
+
+```{r error-distribution}
+# Empirical forecast error distribution from h=1 recursive evaluation
+err_stats <- rec_h1 |>
+  drop_na(error_dlog) |>
+  summarise(
+    n      = n(),
+    mu     = mean(error_dlog),
+    sigma  = sd(error_dlog),
+    p10    = quantile(error_dlog, 0.10),
+    p25    = quantile(error_dlog, 0.25),
+    median = quantile(error_dlog, 0.50),
+    p75    = quantile(error_dlog, 0.75),
+    p90    = quantile(error_dlog, 0.90)
+  )
+
+err_stats |>
+  pivot_longer(everything(), names_to = "Statistic", values_to = "Value") |>
+  mutate(
+    Statistic = recode(Statistic,
+      n      = "N (observations)",
+      mu     = "Mean bias (dlog \u00d7100 units)",
+      sigma  = "SD \u2014 RMSE proxy (dlog \u00d7100 units)",
+      p10    = "10th percentile",
+      p25    = "25th percentile",
+      median = "Median",
+      p75    = "75th percentile",
+      p90    = "90th percentile")
+  ) |>
+  kable(digits = 3,
+        caption = paste0("Empirical distribution of h = 1 recursive forecast errors ",
+                         "(dlog_avg \u00d7 100 units). These parameters calibrate the ",
+                         "zone probability calculations."))
+```
+
+```{r error-histogram, fig.cap="Empirical distribution of h=1 recursive forecast errors (log-difference × 100 units). The distribution should be approximately symmetric and centered near zero in a well-specified model; systematic bias or heavy tails indicate remaining misspecification that widens zone uncertainty."}
+rec_h1 |>
+  drop_na(error_dlog) |>
+  ggplot(aes(x = error_dlog)) +
+  geom_histogram(bins = 20, fill = "#2166ac", alpha = 0.7, color = "white") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray40") +
+  geom_vline(aes(xintercept = err_stats$mu),
+             linetype = "solid", color = "#d6604d", linewidth = 1) +
+  labs(title    = "Forecast Error Distribution \u2014 h = 1 Selected Model",
+       subtitle = "Red line = mean bias. Errors in dlog_avg \u00d7 100 units.",
+       x = "Forecast error (actual \u2212 forecast)",
+       y = "Count") +
+  theme_minimal(base_size = 12)
+```
+
+## Historical Zone Base Rates and Current-Period Comparison
+
+```{r zone-base-rates}
+
+# Classify each quarter in the recursive window by actual realized YoY zone
+base_rates <- emp_q_avg |>
+  arrange(qdate) |>
+  mutate(
+    dlog_l1 = dplyr::lag(dlog_avg, 1),
+    dlog_l2 = dplyr::lag(dlog_avg, 2),
+    dlog_l3 = dplyr::lag(dlog_avg, 3)
+  ) |>
+  mutate(
+    yoy_actual = (dlog_avg + dlog_l1 + dlog_l2 + dlog_l3) / 100
+  ) |>
+  mutate(
+    zone_actual = case_when(
+      yoy_actual >  0.005 ~ "Green",
+      yoy_actual < -0.005 ~ "Red",
+      TRUE                ~ "Yellow"
+    )
+  ) |>
+  filter(
+    qdate >= as.Date("2010-01-01"),
+    !is.na(yoy_actual)
+  )
+
+zone_br <- base_rates |>
+  count(zone_actual, name = "N") |>
+  mutate(
+    Zone          = zone_actual,
+    `Base Rate (%)` = round(N / sum(N) * 100, 1)
+  ) |>
+  select(Zone, N, `Base Rate (%)`) |>
+  arrange(desc(`Base Rate (%)`))
+
+kable(zone_br,
+      caption = paste0("Historical zone frequencies from the recursive evaluation window. ",
+                       "Green = year-over-year private employment growth above +0.5%; ",
+                       "Red = below \u22120.5%; Yellow = between the two thresholds."))
+
+
+```
+
+```{r zone-current-vs-base}
+
+# Current-period zone probabilities vs. historical base rates.
+# Replace forecast_dlog_current with the actual h=1 model output each quarter.
+
+recent_dlogs <- emp_q_avg |>
+  filter(!is.na(dlog_avg)) |>
+  slice_tail(n = 3) |>
+  pull(dlog_avg)
+
+observed_sum_current  <- sum(recent_dlogs)
+current_row <- model_data |>
+  filter(!is.na(dlog_avg)) |>
+  slice_tail(n = 1)
+
+forecast_dlog_current <- as.numeric(
+  predict(mod_h1, newdata = current_row)
+)
+
+if (!is.na(forecast_dlog_current)) {
+  yoy_hat_c <- (observed_sum_current + forecast_dlog_current) / 100
+  bias_yoy  <- err_stats$mu    / 100
+  sigma_yoy <- err_stats$sigma / 100
+
+  p_green_c  <- 1 - pnorm(( 0.005 - yoy_hat_c - bias_yoy) / sigma_yoy)
+  p_red_c    <-     pnorm((-0.005 - yoy_hat_c - bias_yoy) / sigma_yoy)
+  p_yellow_c <- 1 - p_green_c - p_red_c
+
+  zone_br |>
+    left_join(
+      tibble(
+        Zone          = c("Green", "Yellow", "Red"),
+        `Current P(%)` = round(
+          c(p_green_c, p_yellow_c, p_red_c) * 100, 1)
+      ),
+      by = "Zone"
+    ) |>
+    mutate(
+      Signal = case_when(
+        `Current P(%)` > `Base Rate (%)` + 10 ~ "Elevated",
+        `Current P(%)` < `Base Rate (%)` - 10 ~ "Suppressed",
+        TRUE                                   ~ "Near normal"
+      )
+    ) |>
+    kable(caption = paste0(
+      "Current-quarter zone probabilities versus historical base rates. ",
+      "Elevated = current probability exceeds historical base rate by more ",
+      "than 10 percentage points; Suppressed = falls more than 10 points below."))
+}
+```
+```{r yoy-zone-chart}
+# Year-over-year employment growth chart with zone shading
+# and h=1 / h=2 iterated forecast points for publication
+
+# --- 1. Historical rolling YoY from emp_q_avg ---
+yoy_history <- emp_q_avg |>
+  arrange(qdate) |>
+  mutate(
+    dlog_l1 = dplyr::lag(dlog_avg, 1),
+    dlog_l2 = dplyr::lag(dlog_avg, 2),
+    dlog_l3 = dplyr::lag(dlog_avg, 3)
+  ) |>
+  mutate(
+    yoy_actual = (dlog_avg + dlog_l1 + dlog_l2 + dlog_l3) / 100
+  ) |>
+  filter(!is.na(yoy_actual), qdate >= as.Date("2010-01-01"))
+
+# --- 2. h=1 forecast point: Q2 2026 ---
+current_row       <- model_data |>
+  filter(!is.na(dlog_avg)) |>
+  slice_tail(n = 1)
+
+q2_date           <- current_row$qdate + months(3)
+q2_forecast_dlog  <- forecast_dlog_current   # already computed above
+
+recent_dlogs <- emp_q_avg |>
+  filter(!is.na(dlog_avg)) |>
+  slice_tail(n = 3) |>
+  pull(dlog_avg)
+
+q2_yoy <- (sum(recent_dlogs) + q2_forecast_dlog) / 100
+
+# --- 3. h=2 iterated forecast point: Q3 2026 ---
+# Step 2 row: use Q2 2026 actual PC1_CURRENT if May survey is entered;
+# otherwise proxy falls back to PC1_CURRENT_L2 automatically
+q3_date  <- q2_date + months(3)
+
+row_q3 <- model_data |>
+  filter(qdate == q2_date)
+
+# If Q2 2026 row exists in model_data (May survey entered), use it
+# Otherwise fall back to current_row with proxy substitution
+if (nrow(row_q3) == 0) {
+  row_q3 <- current_row
+  for (col_l1 in h2i_spec_sel$cur_l1) {
+    col_l2 <- sub("_L1$", "_L2", col_l1)
+    if (col_l2 %in% names(row_q3))
+      row_q3[[col_l1]] <- current_row[[col_l2]]
+  }
+}
+
+row_q3[["dlog_avg_l1"]] <- q2_forecast_dlog
+row_q3[["dlog_avg_l4"]] <- emp_q_avg |>
+  dplyr::filter(qdate == q3_date - months(12)) |>
+  dplyr::pull(dlog_avg)
+
+q3_forecast_dlog <- as.numeric(predict(mod_h1, newdata = row_q3))
+
+# Q3 YoY uses two observed + two forecast quarters
+q3_yoy <- (recent_dlogs[2] + recent_dlogs[3] +
+           q2_forecast_dlog + q3_forecast_dlog) / 100
+
+# --- 4. Forecast points tibble ---
+forecast_pts <- tibble(
+  qdate  = c(q2_date, q3_date),
+  yoy    = c(q2_yoy,  q3_yoy),
+  label  = c("Q2 2026 (h=1)", "Q3 2026 (h=2 iterated)"),
+  filled = c(TRUE, FALSE)
+)
+
+# Last observed point for connector line
+last_actual <- yoy_history |>
+  slice_tail(n = 1) |>
+  select(qdate, yoy = yoy_actual)
+
+connector <- bind_rows(
+  last_actual,
+  forecast_pts |> select(qdate, yoy)
+)
+
+# --- 5. Plot ---
+x_min <- as.Date("2010-01-01")
+x_max <- q3_date + months(2)
+
+ggplot() +
+  # Zone shading
+  annotate("rect", xmin = x_min, xmax = x_max,
+           ymin =  0.005, ymax =  Inf,
+           fill = "#4dac26", alpha = 0.18) +
+  annotate("rect", xmin = x_min, xmax = x_max,
+           ymin = -0.005, ymax =  0.005,
+           fill = "#f4a736", alpha = 0.22) +
+  annotate("rect", xmin = x_min, xmax = x_max,
+           ymin = -Inf,   ymax = -0.005,
+           fill = "#d6604d", alpha = 0.18) +
+  # Zone threshold lines
+  geom_hline(yintercept = c( 0.005, -0.005),
+             linetype = "dashed", color = "gray50", linewidth = 0.4) +
+  geom_hline(yintercept = 0,
+             linetype = "dotted", color = "gray40", linewidth = 0.4) +
+  # COVID recession shading
+  annotate("rect",
+           xmin = as.Date("2020-04-01"),
+           xmax = as.Date("2020-10-01"),
+           ymin = -Inf, ymax = Inf,
+           fill = "gray20", alpha = 0.10) +
+  # Historical actual YoY line
+  geom_line(data = yoy_history,
+            aes(x = qdate, y = yoy_actual),
+            color = "gray10", linewidth = 0.95) +
+  # Dashed connector to forecast dots
+  geom_line(data = connector,
+            aes(x = qdate, y = yoy),
+            linetype = "dashed", color = "gray40", linewidth = 0.7) +
+  # Forecast dots: filled = h=1, open = h=2
+geom_point(data = forecast_pts,
+           aes(x = qdate, y = yoy, shape = label, fill = label),
+           size = 4, color = "gray10") +
+scale_shape_manual(
+  values = c("Q2 2026 (h=1)"          = 21,
+             "Q3 2026 (h=2 iterated)" = 21)
+) +
+scale_fill_manual(
+  values = c("Q2 2026 (h=1)"          = "gray10",
+             "Q3 2026 (h=2 iterated)" = "white")
+) +
+  scale_shape_manual(
+    values = c("Q2 2026 (h=1)" = 19,
+               "Q3 2026 (h=2 iterated)" = 21)
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 0.1),
+    name   = "Year-over-year private employment growth"
+  ) +
+  scale_x_date(
+    name        = NULL,
+    date_breaks = "2 years",
+    date_labels = "%Y"
+  ) +
+  labs(
+    title    = "St. Cloud Area Private Employment: Year-over-Year Growth",
+    subtitle = paste0(
+      "Green = expansion (>+0.5%)  |  Yellow = flat (\u00b10.5%)  |  ",
+      "Red = contraction (<\u22120.5%)\n",
+      "Filled dot = Q2 2026 forecast  |  ",
+      "Open dot = Q3 2026 forecast "
+    ),
+    shape = NULL
+  ) +
+  guides(
+  shape = guide_legend(
+    title         = NULL,
+    override.aes  = list(fill = c("gray10", "white"))
+  ),
+  fill = "none"
+) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position  = "none",
+    panel.grid.minor = element_blank()
+  )
+ggsave(
+  filename = "stc_yoy_employment_chart.pdf",
+  plot     = last_plot(),
+  width    = 7,
+  height   = 4.5,
+  units    = "in",
+  device   = "pdf"
+)
+```
+
+
+## Worked Example
+
+```{r zone-example}
+# Illustrative zone probability calculation.
+# Suppose the three most recently observed quarterly log-differences are:
+#   dlog[t-1] = 0.6, dlog[t-2] = 0.5, dlog[t-3] = 0.4
+# and the h=1 model forecasts dlog[t] = 0.3
+# Then forecasted YoY = (0.6 + 0.5 + 0.4 + 0.3) / 100 = 0.018 (1.8%)
+
+observed_sum    <- 0.6 + 0.5 + 0.4   # three observed quarters (dlog × 100)
+forecast_dlog   <- 0.3                # h=1 point forecast (dlog × 100)
+yoy_hat         <- (observed_sum + forecast_dlog) / 100
+
+# Use empirical error distribution (rescaled to annual YoY units)
+bias_yoy  <- err_stats$mu    / 100
+sigma_yoy <- err_stats$sigma / 100   # approximate: ignores error in observed terms
+
+green_thresh <-  0.005   # +0.5% annual in fractional units
+red_thresh   <- -0.005   # -0.5% annual in fractional units
+
+p_green  <- 1 - pnorm((green_thresh - yoy_hat - bias_yoy) / sigma_yoy)
+p_red    <-     pnorm((red_thresh   - yoy_hat - bias_yoy) / sigma_yoy)
+p_yellow <- 1 - p_green - p_red
+
+tibble(
+  Item = c(
+    "Observed dlog sum (3 quarters, \u00d7100 units)",
+    "Forecasted dlog[t] (\u00d7100 units)",
+    "Forecasted year-over-year growth",
+    "Mean forecast bias (annual YoY units)",
+    "Forecast SD (annual YoY units)",
+    "P(Green \u2014 growth > +0.5%)",
+    "P(Yellow \u2014 growth \u22120.5% to +0.5%)",
+    "P(Red \u2014 growth < \u22120.5%)"
+  ),
+  Value = c(
+    round(observed_sum, 2),
+    round(forecast_dlog, 2),
+    sprintf("%.2f%%", yoy_hat * 100),
+    sprintf("%.4f", bias_yoy),
+    sprintf("%.4f", sigma_yoy),
+    sprintf("%.1f%%", p_green  * 100),
+    sprintf("%.1f%%", p_yellow * 100),
+    sprintf("%.1f%%", p_red    * 100)
+  )
+) |>
+  kable(caption = paste0("Worked example of zone probability calculation. ",
+                         "Input values are illustrative; actual values are ",
+                         "replaced with current-period model output at publication time. ",
+                         "The error SD is derived from the full recursive evaluation window."))
+```
+
+## Notes for Implementation
+
+Several practical issues must be resolved before zone probabilities are
+reported publicly:
+
+**Error window for calibration.** The zone probabilities above use
+$\sigma_\varepsilon$ from the full recursive evaluation window, which
+spans both pre- and post-pandemic periods. The post-pandemic error
+standard deviation is substantially larger than the pre-pandemic figure.
+Separate calibration by sub-period — or use of only the most recent
+twelve to sixteen quarters — may produce more honest uncertainty
+intervals for current conditions.
+
+**Normality assumption.** The normal approximation is convenient but
+the empirical error distribution may have heavier tails, particularly
+in COVID-adjacent periods. A non-parametric approach — directly
+counting what fraction of historical errors would move a given point
+forecast across a zone boundary — is more robust and requires no
+distributional assumption.
+
+**DEED data revisions.** The 76% / 15% / 9% historical zone frequencies
+noted in the overview were computed prior to the most recent DEED
+revision. These figures should be recalculated on the revised series
+before publication and treated as a calibration check: if the model
+assigns P(Green) near 0.76 on average over a long historical window,
+it is well-calibrated; if not, the zone thresholds or error
+distribution may need adjustment.
+
+**h = 2 zone probabilities.** The h = 2 forecast contributes to zone
+assessment two quarters ahead. At publication time, only two of the
+four annual growth terms are observed, so the uncertainty is larger.
+The h = 2 zone probability calculation follows the same algebra but
+uses $\sigma_\varepsilon$ from the h = 2 error distribution, which is
+always larger than at h = 1. Publishing both a current-quarter zone
+(h = 1) and a two-quarter-ahead zone signal (h = 2) gives audiences a
+directional picture of the near-term trajectory while being transparent
+about the greater uncertainty at the longer horizon.
+
+------------------------------------------------------------------------
+
+# Session Information
+
+```{r session-info}
+sessionInfo()
+```

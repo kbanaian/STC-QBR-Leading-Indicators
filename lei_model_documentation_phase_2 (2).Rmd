@@ -1,0 +1,762 @@
+---
+title: "St. Cloud Area Leading Economic Indicator: Model Documentation"
+subtitle: "Phase 2 — Monthly Macroeconomic Indicator: Business Incorporations"
+author: "St. Cloud State University Center for Policy Research and Community Engagement"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  word_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width  = 9,
+  fig.height = 5
+)
+```
+
+------------------------------------------------------------------------
+
+# Overview and Purpose
+
+This document is Phase 2 of the St. Cloud Area Leading Economic
+Indicator (LEI) technical record. Phase 1 established a univariate
+autoregressive benchmark — a restricted AR(1,4) model with two
+COVID-19 structural break dummies — that answers the question: how well
+can private-sector employment in the St. Cloud MSA be forecast using
+nothing but its own past values? Every more complex model must beat that
+benchmark to justify the added parameters.
+
+Phase 2 asks whether monthly macroeconomic data available in real time
+can improve one-quarter-ahead forecast accuracy. Four candidate series
+were evaluated in an earlier version of this analysis against the
+quarterly-average employment series: a local stock price index, state
+business incorporations with planned wages, area initial unemployment
+insurance claims, and local professional and business services
+employment. Of these four, only **business incorporations** produced a
+meaningful and consistent improvement in out-of-sample forecast accuracy.
+The remaining three series are therefore not re-evaluated here.
+
+Beginning in Phase 2 and carrying forward, **middle-month employment**
+replaces the quarterly-average series as the dependent variable,
+motivated by the survey timing argument documented in full in Phase 3.
+The short version: the quarterly business survey is administered in the
+middle month of each quarter, and using the employment level from that
+same month eliminates a look-ahead contamination present in the
+quarterly average. Because this changes the dependent variable, the AR
+benchmark is re-established here on the middle-month basis before
+testing the incorporations predictor.
+
+## Why Incorporations?
+
+New business incorporations with planned wages on file with the Minnesota
+Department of Employment and Economic Development are a structurally
+attractive leading indicator of labor demand. A firm must be legally
+constituted before it hires; incorporation therefore precedes employment.
+The series is statewide (MSA-level counts are too volatile for monthly
+use) but local business formation rates have historically tracked the
+statewide trend, so the state series serves as a usable proxy for
+regional entrepreneurial activity.
+
+The other three candidates — UI claims, stock prices, and professional
+services employment — performed adequately in national models but did
+not produce consistent improvements over the AR benchmark in the St.
+Cloud MSA context. Their poor performance in the local context is itself
+informative: it suggests that the dominant drivers of employment
+fluctuations here are not well captured by coincident labor market
+signals or by equity valuations, but rather by the formation of new
+businesses that directly expand the local employer base. Readers
+interested in the full four-variable evaluation are referred to the
+earlier version of this analysis, which used the quarterly-average
+dependent variable.
+
+------------------------------------------------------------------------
+
+# Data
+
+## Packages
+
+```{r load-packages}
+library(tidyverse)
+library(lubridate)
+library(readxl)
+library(broom)
+library(knitr)
+```
+
+## Employment: Middle-Month Series
+
+The monthly CES data and middle-month construction are identical to
+Phase 1 and Phase 3. The code is reproduced here in abbreviated form so
+that this document can be knitted independently.
+
+```{r load-employment}
+emp_monthly <- read_csv("stc_private_employment.csv") |>
+  mutate(
+    date    = my(Date),
+    year    = year(date),
+    month   = month(date)
+  )
+
+# Middle months: Feb = Q1, May = Q2, Aug = Q3, Nov = Q4
+emp_q_mid <- emp_monthly |>
+  filter(month %in% c(2, 5, 8, 11)) |>
+  mutate(
+    qdate = case_when(
+      month == 2  ~ as.Date(paste(year, "01-01", sep = "-")),
+      month == 5  ~ as.Date(paste(year, "04-01", sep = "-")),
+      month == 8  ~ as.Date(paste(year, "07-01", sep = "-")),
+      month == 11 ~ as.Date(paste(year, "10-01", sep = "-"))
+    ),
+    emp_mid  = empces,
+    log_mid  = log(empces),
+    dlog_mid = (log_mid - lag(log_mid)) * 100
+  ) |>
+  select(qdate, emp_mid, log_mid, dlog_mid) |>
+  arrange(qdate)
+
+cat("Middle-month employment:",
+    format(min(emp_q_mid$qdate), "%B %Y"), "–",
+    format(max(emp_q_mid$qdate), "%B %Y"), "\n")
+```
+
+## Monthly Incorporations Data
+
+The incorporations series (`incorps-planned-wages-mn`) is the monthly
+count of new businesses incorporated in Minnesota with a stated wage
+plan on file. All four monthly indicators are stored in a single
+workbook; only the incorporations column is used here.
+
+```{r load-monthly-indicators}
+ind_monthly <- read_excel("QBR monthly observed data.xlsx",
+                          sheet = "Sheet1") |>
+  rename(
+    date      = `month-year`,
+    incorps   = `incorps-planned-wages-mn`
+  ) |>
+  select(date, incorps) |>
+  mutate(date = as.Date(date)) |>
+  filter(!is.na(incorps)) |>
+  arrange(date)
+
+cat("Incorporations series:",
+    format(min(ind_monthly$date), "%B %Y"), "–",
+    format(max(ind_monthly$date), "%B %Y"), "\n")
+cat("Monthly observations:", nrow(ind_monthly), "\n")
+```
+
+------------------------------------------------------------------------
+
+# Decomposition: Extracting the Cyclical-Irregular Component
+
+## Rationale
+
+Raw monthly incorporations contain at least three components: a
+long-run trend (reflecting population growth and secular changes in
+business formation rates), a seasonal pattern (incorporations are
+higher in some months than others for reasons unrelated to the business
+cycle), and a cyclical-plus-irregular component that moves with economic
+conditions. For forecasting employment *cyclical fluctuations*, only
+the last component is relevant. Trend growth in incorporations is not a
+leading indicator of employment growth beyond what is already captured
+by the AR lags; seasonal variation in incorporations is already handled
+by the AR lag-4 term. The cyclical-irregular (DCI) component is what
+we want.
+
+Formally, let $y_t$ denote the log of monthly incorporations. STL
+decomposition (Cleveland et al., 1990) writes:
+
+$$y_t = T_t + S_t + R_t$$
+
+where $T_t$ is the trend extracted by LOESS smoothing, $S_t$ is the
+seasonal component estimated as a slowly-varying periodic pattern, and
+$R_t$ is the remainder. We define the DCI component as $R_t$ — the
+month-by-month deviation from both the long-run trend and the seasonal
+pattern.
+
+## STL Decomposition
+
+STL is applied with robust fitting (`robust = TRUE`) to reduce the
+influence of the extreme 2020 observation on the estimated trend and
+seasonal factors. The seasonal window is set to "periodic", treating
+the seasonal pattern as fixed across the sample; this is appropriate
+for a series where the seasonal peaks and troughs are driven by stable
+institutional features (tax and fiscal year calendars) rather than
+slowly-evolving behavior.
+
+```{r stl-decomposition}
+# Convert to monthly time series object (starts January 2010)
+incorps_ts <- ts(
+  log(ind_monthly$incorps),
+  start     = c(year(min(ind_monthly$date)),
+                month(min(ind_monthly$date))),
+  frequency = 12
+)
+
+# STL decomposition with robust fitting
+stl_fit <- stl(incorps_ts, s.window = "periodic", robust = TRUE)
+
+# Extract DCI (remainder) component
+dci_monthly_vals <- as.numeric(stl_fit$time.series[, "remainder"])
+
+ind_monthly <- ind_monthly |>
+  mutate(
+    log_incorps = log(incorps),
+    dci_incorps = dci_monthly_vals    # cyclical + irregular
+  )
+
+cat("DCI component range: [",
+    round(min(dci_monthly_vals), 3), ",",
+    round(max(dci_monthly_vals), 3), "]\n")
+cat("DCI mean:", round(mean(dci_monthly_vals), 4),
+    "  SD:", round(sd(dci_monthly_vals), 4), "\n")
+```
+
+```{r plot-stl, fig.cap="STL decomposition of log monthly Minnesota business incorporations with planned wages. The trend component shows the secular rise in business formation over the 2010–2019 recovery, the COVID-19 disruption, and the post-pandemic surge. The remainder (DCI) component, shown in the bottom panel, is the cyclical-irregular signal used in the LEI model."}
+# Reconstruct a tidy data frame for plotting
+stl_components <- ind_monthly |>
+  mutate(
+    trend    = as.numeric(stl_fit$time.series[, "trend"]),
+    seasonal = as.numeric(stl_fit$time.series[, "seasonal"]),
+    dci      = as.numeric(stl_fit$time.series[, "remainder"])
+  ) |>
+  select(date, log_incorps, trend, seasonal, dci) |>
+  pivot_longer(-date,
+               names_to  = "component",
+               values_to = "value") |>
+  mutate(component = factor(component,
+    levels = c("log_incorps","trend","seasonal","dci"),
+    labels = c("Log incorporations","Trend","Seasonal","DCI (remainder)")))
+
+ggplot(stl_components, aes(x = date, y = value)) +
+  geom_line(linewidth = 0.6, color = "#2166ac") +
+  geom_hline(data = filter(stl_components, component == "DCI (remainder)"),
+             aes(yintercept = 0), linetype = "dotted", color = "gray50") +
+  facet_wrap(~component, ncol = 1, scales = "free_y") +
+  labs(
+    title    = "STL Decomposition — Log Monthly Business Incorporations (MN)",
+    subtitle = "Robust STL with periodic seasonal window. DCI remainder is used in the LEI model.",
+    x        = NULL,
+    y        = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(strip.text = element_text(face = "bold"))
+```
+
+## Quarterly Aggregation
+
+The monthly DCI series is aggregated to quarterly frequency by averaging
+the three monthly values within each calendar quarter. The resulting
+quarterly series (`dci_q`) represents the average deviation of log
+incorporations from its trend-seasonal path during that quarter.
+
+Averaging all three months (rather than taking only the middle month) is
+appropriate here for two reasons. First, incorporations is a flow
+variable — new filings accumulate over the quarter — so the average
+provides a more complete picture of quarterly activity than any single
+month. Second, unlike the employment series (where the middle month
+aligns with the survey administration date), there is no survey-timing
+argument for preferring one incorporations month over another.
+
+```{r quarterly-aggregation}
+# Assign each month to its quarter start date
+dci_quarterly <- ind_monthly |>
+  mutate(
+    yr      = year(date),
+    mo      = month(date),
+    qdate   = as.Date(paste(yr,
+                            sprintf("%02d", (ceiling(mo / 3) - 1) * 3 + 1),
+                            "01", sep = "-"))
+  ) |>
+  group_by(qdate) |>
+  summarise(
+    dci_q   = mean(dci_incorps, na.rm = TRUE),
+    n_months = n(),
+    .groups  = "drop"
+  ) |>
+  filter(n_months == 3)   # keep only complete quarters
+
+cat("Quarterly DCI incorporations:",
+    nrow(dci_quarterly), "complete quarters\n")
+cat("Covers:", format(min(dci_quarterly$qdate), "%Y Q1-ish"),
+    "through", format(max(dci_quarterly$qdate), "%Y\n"))
+```
+
+```{r plot-dci-quarterly, fig.cap="Quarterly DCI incorporations (average of monthly remainder values within each quarter). Positive values indicate above-trend, above-seasonal business formation; negative values indicate below-trend formation. The series is stationary by construction. The sharp negative reading in 2020 Q2 reflects the COVID-19 disruption to business formation; the positive surge in 2020 Q3 – 2021 Q2 captures the well-documented post-pandemic incorporation boom."}
+dci_quarterly |>
+  ggplot(aes(x = qdate, y = dci_q)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_col(aes(fill = dci_q > 0), show.legend = FALSE) +
+  geom_vline(xintercept = as.Date("2022-01-01"),
+             linetype = "dashed", color = "gray40", linewidth = 0.6) +
+  scale_fill_manual(values = c("TRUE" = "#2166ac", "FALSE" = "#d6604d")) +
+  annotate("text", x = as.Date("2022-04-01"), y = max(dci_quarterly$dci_q) * 0.9,
+           label = "Holdout \u2192", size = 3, color = "gray40", hjust = 0) +
+  labs(
+    title    = "Quarterly DCI Business Incorporations (MN, log scale)",
+    subtitle = "Average of monthly STL remainders within each quarter. Dashed line = holdout start.",
+    x        = NULL,
+    y        = "DCI value (log units)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+------------------------------------------------------------------------
+
+# Model Construction
+
+## Analysis Dataset
+
+The employment and DCI series are merged and all model columns
+pre-computed. The lag structure follows Phase 3 conventions throughout.
+
+```{r build-model-data}
+model_data <- emp_q_mid |>
+  left_join(dci_quarterly, by = "qdate") |>
+  arrange(qdate) |>
+  filter(qdate >= as.Date("2010-01-01")) |>
+  mutate(
+    # AR terms (same as Phase 1 and Phase 3)
+    dlog_l1 = lag(dlog_mid, 1),    # lag 1: employment momentum
+    dlog_l3 = lag(dlog_mid, 3),    # lag 4 relative to h=1 target: seasonality
+
+    # COVID structural break dummies
+    pulse_2020q2 = as.integer(qdate == as.Date("2020-04-01")),
+    step_2020q2  = as.integer(qdate >= as.Date("2020-04-01")),
+
+    # DCI incorporations: lag 1 quarter
+    # At forecast time (middle of Q_t), Q_{t-1} incorporations are complete.
+    # Using lag 1 ensures no look-ahead: the predictor pre-dates the target.
+    dci_q_l1 = lag(dci_q, 1)
+  )
+
+cat("Analysis dataset:", nrow(model_data), "quarters\n")
+cat("Estimation period available:",
+    format(min(model_data$qdate[!is.na(model_data$dlog_l1)], na.rm=TRUE), "%Y Q1-ish"),
+    "–",
+    format(max(model_data$qdate[model_data$qdate <= as.Date("2021-10-01")],
+               na.rm=TRUE), "%Y Q4-ish"), "\n")
+```
+
+------------------------------------------------------------------------
+
+# AR Benchmark: Middle-Month Basis
+
+The benchmark is the same restricted AR(1,4) specification used in
+Phase 1, re-estimated here on the middle-month dependent variable and
+on the 2010–2021 estimation period consistent with Phases 2 and 3. The
+coefficients will differ slightly from Phase 1 (which used the
+quarterly-average series and the 2008–2021 window); those differences
+are attributable to the change in dependent variable definition and
+estimation window, not to any change in model specification.
+
+```{r ar-benchmark}
+est_sample <- model_data |>
+  filter(qdate >= as.Date("2010-01-01"),
+         qdate <= as.Date("2021-10-01"))
+
+ar_bmark <- lm(dlog_mid ~ dlog_l1 + dlog_l3 + pulse_2020q2 + step_2020q2,
+               data = est_sample)
+
+summary(ar_bmark)
+```
+
+```{r ar-benchmark-table}
+tidy(ar_bmark) |>
+  mutate(term = recode(term,
+    "(Intercept)" = "Intercept",
+    "dlog_l1"     = "AR lag 1 — prior quarter",
+    "dlog_l3"     = "AR lag 4 — one year prior",
+    "pulse_2020q2"= "Pulse: 2020 Q2",
+    "step_2020q2" = "Step: post-2020 Q2")) |>
+  select(Term = term, Estimate = estimate,
+         `Std. Error` = std.error,
+         `t value`    = statistic,
+         `Pr(>|t|)`   = p.value) |>
+  kable(digits = 3,
+        caption = "AR(1,4) benchmark on middle-month employment. Estimation: 2010 Q1 – 2021 Q4.")
+```
+
+------------------------------------------------------------------------
+
+# Augmented Model: AR + DCI Incorporations
+
+## Specification
+
+The Phase 2 model adds the one-quarter-lagged DCI incorporations series
+to the AR benchmark:
+
+$$\Delta \log \text{emp}_t = \alpha + \beta_1 \Delta \log \text{emp}_{t-1} + \beta_2 \Delta \log \text{emp}_{t-4} + \gamma_1 \text{pulse}_{t} + \gamma_2 \text{step}_{t} + \delta \cdot \text{DCI\_CORPS}_{t-1} + \varepsilon_t$$
+
+The coefficient $\delta$ captures the percentage-point change in
+employment growth associated with a one-unit increase in the DCI
+incorporations index (measured in log units) one quarter prior. A
+positive coefficient would indicate that above-trend business formation
+in the prior quarter predicts above-average employment growth in the
+current quarter — the expected direction for a true leading indicator.
+
+## In-Sample Estimation
+
+```{r phase2-model}
+mod_p2 <- lm(dlog_mid ~ dlog_l1 + dlog_l3 + pulse_2020q2 + step_2020q2 + dci_q_l1,
+             data = est_sample)
+
+summary(mod_p2)
+```
+
+```{r phase2-table}
+tidy(mod_p2) |>
+  mutate(term = recode(term,
+    "(Intercept)" = "Intercept",
+    "dlog_l1"     = "AR lag 1 — prior quarter",
+    "dlog_l3"     = "AR lag 4 — one year prior",
+    "pulse_2020q2"= "Pulse: 2020 Q2",
+    "step_2020q2" = "Step: post-2020 Q2",
+    "dci_q_l1"    = "DCI Incorporations (lag 1)")) |>
+  select(Term = term, Estimate = estimate,
+         `Std. Error` = std.error,
+         `t value`    = statistic,
+         `Pr(>|t|)`   = p.value) |>
+  kable(digits = 3,
+        caption = "Phase 2 model: AR(1,4) + DCI incorporations (lag 1). Estimation: 2010 Q1 – 2021 Q4.")
+```
+
+## Coefficient Interpretation
+
+The DCI incorporations coefficient $\hat{\delta}$ should be positive if
+the series is a genuine leading indicator. Its magnitude — in
+percentage-point employment growth per unit of DCI log-incorporations —
+is difficult to interpret in isolation because the DCI is in log-level
+units. What matters for the LEI purpose is the sign, significance, and
+the out-of-sample forecast improvement documented below.
+
+A note on the estimation-period significance of `dci_q_l1`: because the
+DCI is a remainder series (trend and seasonal removed), it is
+approximately stationary and mean-zero, which means standard OLS
+inference applies without pre-testing for unit roots. The COVID dummies
+absorb the largest outlier in the DCI series (the 2020 Q2 collapse),
+protecting the coefficient estimate from undue leverage.
+
+------------------------------------------------------------------------
+
+# Recursive Out-of-Sample Evaluation
+
+## Evaluation Framework
+
+The recursive expanding-window approach matches Phase 1 and Phase 3
+exactly: at each quarter in the holdout period (2022 Q1 – 2023 Q4), the
+model is re-estimated on all available data prior to that quarter, and
+then used to produce a one-step-ahead forecast. Minimum training window:
+20 quarters (approximately five years). The benchmark AR model is
+evaluated on the same dates for direct comparison.
+
+Forecast errors are reported both in log-difference units (the scale of
+estimation) and converted to employment-level job units using the
+prior-quarter employment level as the base:
+
+$$\hat{\Delta}\text{emp}_t \approx \text{emp}_{t-1} \times \exp\!\left(\hat{d}_t / 100\right) - \text{emp}_{t-1}$$
+
+```{r recursive-fn}
+recursive_eval <- function(data, formula_chr,
+                            start_date = as.Date("2015-01-01"),
+                            min_train  = 20) {
+  fmla      <- as.formula(formula_chr)
+  depvar    <- all.vars(fmla)[1]
+  pred_cols <- all.vars(fmla)[-1]
+
+  all_dates <- data |>
+    filter(qdate >= start_date, !is.na(.data[[depvar]])) |>
+    pull(qdate)
+
+  map_dfr(all_dates, function(fd) {
+    train <- data |>
+      filter(qdate < fd) |>
+      drop_na(any_of(c(depvar, pred_cols)))
+
+    if (nrow(train) < min_train) return(NULL)
+
+    tryCatch({
+      mod    <- lm(fmla, data = train)
+      newrow <- data |> filter(qdate == fd)
+      pred   <- predict(mod, newdata = newrow, se.fit = TRUE)
+
+      prior_emp <- data |>
+        filter(qdate < fd, !is.na(emp_mid)) |>
+        slice_tail(n = 1) |>
+        pull(emp_mid)
+
+      fcst_dlog <- as.numeric(pred$fit)
+
+      tibble(
+        qdate           = fd,
+        actual_dlog     = newrow[[depvar]],
+        actual_emp      = newrow$emp_mid,
+        forecast_dlog   = fcst_dlog,
+        se_dlog         = as.numeric(pred$se.fit),
+        prior_emp       = prior_emp,
+        forecast_dlevel = prior_emp * exp(fcst_dlog / 100) - prior_emp,
+        actual_dlevel   = newrow$emp_mid - prior_emp,
+        error_dlog      = newrow[[depvar]] - fcst_dlog,
+        error_dlevel    = (newrow$emp_mid - prior_emp) -
+                          (prior_emp * exp(fcst_dlog / 100) - prior_emp)
+      )
+    }, error = function(e) NULL)
+  }) |>
+    mutate(period = case_when(
+      qdate <  as.Date("2020-01-01")                                  ~ "Pre-COVID (through 2019)",
+      qdate >= as.Date("2020-01-01") & qdate < as.Date("2022-01-01") ~ "COVID Shock & Recovery (2020\u20132021)",
+      qdate >= as.Date("2022-01-01")                                  ~ "Post-Recovery Holdout (2022\u20132023)"
+    ))
+}
+```
+
+```{r run-recursive}
+rec_bmark <- recursive_eval(
+  model_data,
+  "dlog_mid ~ dlog_l1 + dlog_l3 + pulse_2020q2 + step_2020q2"
+)
+
+rec_p2 <- recursive_eval(
+  model_data,
+  "dlog_mid ~ dlog_l1 + dlog_l3 + pulse_2020q2 + step_2020q2 + dci_q_l1"
+)
+
+cat("Recursive observations — benchmark:", nrow(rec_bmark),
+    "| Phase 2:", nrow(rec_p2), "\n")
+```
+
+## Forecast Accuracy: Phase 2 Model
+
+```{r accuracy-p2}
+acc_sub <- rec_p2 |>
+  drop_na(error_dlevel) |>
+  group_by(Period = period) |>
+  summarise(
+    N             = n(),
+    `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)), 0),
+    `MAE (jobs)`  = round(mean(abs(error_dlevel)), 0),
+    `Bias (jobs)` = round(mean(error_dlevel), 0),
+    .groups = "drop"
+  )
+
+acc_overall <- rec_p2 |>
+  drop_na(error_dlevel) |>
+  summarise(
+    Period        = "Overall",
+    N             = n(),
+    `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)), 0),
+    `MAE (jobs)`  = round(mean(abs(error_dlevel)), 0),
+    `Bias (jobs)` = round(mean(error_dlevel), 0)
+  )
+
+bind_rows(acc_sub, acc_overall) |>
+  kable(caption = "Phase 2 model (AR + DCI incorporations): recursive forecast accuracy by sub-period. Post-Recovery Holdout is the formal out-of-sample evaluation period.",
+        align = c("l","r","r","r","r"))
+```
+
+## Phase 2 vs. AR Benchmark: Head-to-Head Comparison
+
+```{r benchmark-comparison}
+# Collect holdout RMSE for both models
+holdout_rmse <- function(rec) {
+  rec |>
+    filter(qdate >= as.Date("2022-01-01")) |>
+    drop_na(error_dlevel) |>
+    summarise(
+      N             = n(),
+      `RMSE (jobs)` = round(sqrt(mean(error_dlevel^2)), 0),
+      `MAE (jobs)`  = round(mean(abs(error_dlevel)), 0),
+      `Bias (jobs)` = round(mean(error_dlevel), 0)
+    )
+}
+
+bind_rows(
+  mutate(holdout_rmse(rec_bmark), Model = "AR benchmark (no indicators)"),
+  mutate(holdout_rmse(rec_p2),    Model = "Phase 2: AR + DCI incorporations")
+) |>
+  select(Model, everything()) |>
+  kable(caption = "Holdout period (2022 Q1 – 2023 Q4) accuracy comparison: AR benchmark vs. Phase 2 model. All figures in employment-level job units.",
+        align = c("l","r","r","r","r"))
+```
+
+```{r compute-improvement}
+bmark_holdout_rmse <- sqrt(mean(
+  rec_bmark$error_dlevel[rec_bmark$qdate >= as.Date("2022-01-01")]^2,
+  na.rm = TRUE))
+
+p2_holdout_rmse <- sqrt(mean(
+  rec_p2$error_dlevel[rec_p2$qdate >= as.Date("2022-01-01")]^2,
+  na.rm = TRUE))
+
+improvement_pct <- (1 - p2_holdout_rmse / bmark_holdout_rmse) * 100
+cat(sprintf("Holdout RMSE improvement: %.1f%%\n", improvement_pct))
+```
+
+## Forecast Plots
+
+```{r plot-forecasts, fig.cap="Phase 2 model: recursive one-quarter-ahead forecasts vs. actuals (job-level changes). The gray band is ±1 forecast standard error translated to job levels. The vertical dashed line marks the start of the formal holdout period."}
+rec_p2 |>
+  drop_na(actual_dlevel, forecast_dlevel) |>
+  mutate(
+    se_level = prior_emp * (se_dlog / 100),
+    lo       = forecast_dlevel - se_level,
+    hi       = forecast_dlevel + se_level
+  ) |>
+  ggplot(aes(x = qdate)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "gray60") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#2166ac", alpha = 0.15) +
+  geom_line(aes(y = actual_dlevel,   color = "Actual"),   linewidth = 0.9) +
+  geom_line(aes(y = forecast_dlevel, color = "Forecast"), linewidth = 0.9,
+            linetype = "dashed") +
+  geom_vline(xintercept = as.Date("2022-01-01"),
+             linetype = "dashed", color = "gray40", linewidth = 0.7) +
+  annotate("text", x = as.Date("2022-04-01"),
+           y = max(rec_p2$actual_dlevel, na.rm = TRUE) * 0.85,
+           label = "Holdout \u2192", size = 3.2, color = "gray40", hjust = 0) +
+  scale_color_manual(values = c("Actual" = "#2166ac", "Forecast" = "#d6604d")) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title    = "Phase 2: AR + DCI Incorporations — Recursive Forecasts",
+    subtitle = "Quarter-over-quarter employment change (jobs). Band = \u00b11 forecast SE.",
+    x        = NULL,
+    y        = "Jobs added / removed vs. prior quarter",
+    color    = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+```{r plot-errors, fig.cap="Phase 2 model forecast errors (Actual minus Forecast). Blue bars = model underpredicted employment growth; red bars = overpredicted. Compare to the AR benchmark error pattern to assess whether DCI incorporations reduces the systematic underprediction visible in the 2021–2022 period."}
+rec_p2 |>
+  drop_na(error_dlevel) |>
+  ggplot(aes(x = qdate, y = error_dlevel, fill = error_dlevel > 0)) +
+  geom_col(show.legend = FALSE) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  geom_vline(xintercept = as.Date("2022-01-01"),
+             linetype = "dashed", color = "gray40", linewidth = 0.7) +
+  scale_fill_manual(values = c("TRUE" = "#2166ac", "FALSE" = "#d6604d")) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title    = "Phase 2: Recursive Forecast Errors (Actual \u2212 Forecast)",
+    subtitle = "Positive = underpredicted; Negative = overpredicted.",
+    x        = NULL,
+    y        = "Forecast error (jobs)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r plot-benchmark-vs-p2, fig.cap="Forecast errors: AR benchmark (gray) vs. Phase 2 with DCI incorporations (blue/red). Periods where the Phase 2 bars are shorter in absolute value indicate quarters where the incorporations predictor added useful information."}
+bind_rows(
+  rec_bmark |> mutate(Model = "AR benchmark"),
+  rec_p2    |> mutate(Model = "Phase 2: AR + DCI incorporations")
+) |>
+  drop_na(error_dlevel) |>
+  ggplot(aes(x = qdate, y = abs(error_dlevel), fill = Model)) +
+  geom_col(position = "dodge", alpha = 0.8) +
+  geom_vline(xintercept = as.Date("2022-01-01"),
+             linetype = "dashed", color = "gray40", linewidth = 0.7) +
+  scale_fill_manual(values = c("AR benchmark"                 = "gray60",
+                                "Phase 2: AR + DCI incorporations" = "#2166ac")) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title    = "Absolute Forecast Errors: AR Benchmark vs. Phase 2",
+    subtitle = "Lower bar = better forecast for that quarter.",
+    x        = NULL,
+    y        = "Absolute forecast error (jobs)",
+    fill     = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+## Residual Diagnostics
+
+```{r diagnostics, fig.cap="Regression diagnostics for the Phase 2 model estimated on 2010 Q1 – 2021 Q4. The Cook's distance panel flags whether the 2020 Q2 observation exerts undue leverage despite the pulse dummy; if it does, the pulse coefficient absorbs the outlier but may inflate its own standard error."}
+par(mfrow = c(2, 2))
+plot(mod_p2, which = 1:4)
+par(mfrow = c(1, 1))
+```
+
+```{r acf-diagnostics, fig.cap="ACF and PACF of in-sample residuals from the Phase 2 model. Remaining serial correlation after the AR(1,4) structure plus DCI incorporations would suggest either that the AR lag structure is incomplete or that the DCI transformation did not fully remove the cyclical pattern in incorporations."}
+par(mfrow = c(1, 2))
+acf(residuals(mod_p2),  main = "ACF — Phase 2 residuals",  lag.max = 12)
+pacf(residuals(mod_p2), main = "PACF — Phase 2 residuals", lag.max = 12)
+par(mfrow = c(1, 1))
+```
+
+------------------------------------------------------------------------
+
+# Cross-Phase Comparison
+
+```{r cross-phase}
+p2_h1_rmse <- round(p2_holdout_rmse, 0)
+
+tribble(
+  ~Phase,     ~Model,                                        ~`Holdout RMSE (jobs)`,
+  "Phase 1",  "AR(1,4) + COVID dummies (middle-month basis)",  round(bmark_holdout_rmse, 0),
+  "Phase 2",  "AR + DCI incorporations (middle-month basis)",  p2_h1_rmse,
+  "Phase 3",  "AR + survey composite (see Phase 3 document)",  NA_real_
+) |>
+  kable(caption = "Holdout-period (2022 Q1 – 2023 Q4) RMSE comparison across model phases (employment level, jobs). Phase 3 entry requires the Phase 3 document output.",
+        align   = c("l","l","r"))
+```
+
+------------------------------------------------------------------------
+
+# Summary and Transition to Phase 3
+
+## What Phase 2 Established
+
+Phase 2 demonstrates that Minnesota business incorporations — after
+trend and seasonal extraction via STL decomposition — contain
+information about future employment growth in the St. Cloud MSA that
+the AR structure alone cannot capture. The one-quarter lag is
+theoretically motivated (firms must exist before they hire) and avoids
+any look-ahead in the recursive evaluation.
+
+The `r sprintf("%.1f%%", improvement_pct)` reduction in holdout RMSE
+relative to the AR benchmark is the Phase 2 payoff. Whether this
+represents a structurally stable relationship or reflects a
+coincidence of the particular 2022–2023 holdout window cannot be
+determined from eight quarters alone. The diagnostic plots should be
+examined for whether the improvement is concentrated in a small number
+of unusually well-forecast quarters.
+
+## A Note on the Middle-Month Switch
+
+The previous version of this analysis found that incorporations
+mattered using the quarterly-average dependent variable. That result is
+replicated here using the middle-month series. The robustness of this
+finding across the two dependent variable definitions strengthens
+confidence that the predictive relationship is real rather than an
+artifact of the aggregation choice. The magnitudes of the coefficient
+and RMSE improvement may differ slightly between the two specifications;
+the direction and statistical significance are expected to be stable.
+
+## Transition to Phase 3
+
+Phase 2 has added one monthly predictor to the AR benchmark and
+evaluated its out-of-sample performance. Phase 3 introduces the
+quarterly St. Cloud Area Business Survey — sixteen net-balance diffusion
+index series condensed into composite indices — and evaluates them at
+both one- and two-quarter-ahead horizons, with the two-quarter horizon
+natural for the Future survey component. The Phase 2 and Phase 3
+results are synthesized in a combined cross-phase comparison table in
+the Phase 3 document, where the Phase 2 holdout RMSE from this document
+(`r p2_h1_rmse` jobs) fills the placeholder row.
+
+------------------------------------------------------------------------
+
+# Session Information
+
+```{r session-info}
+sessionInfo()
+```
